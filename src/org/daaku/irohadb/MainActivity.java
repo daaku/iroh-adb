@@ -30,7 +30,7 @@ import org.json.JSONObject;
  */
 public class MainActivity extends Activity implements TunnelService.Listener {
     private static final int BG = 0xFF101014, BLUE = 0xFF2F6FDE, BUTTON = 0xFF2A2A33, WHITE = 0xFFFFFFFF,
-            MUTED = 0xFFA0A0A8, GREEN = 0xFF5BD68A, RED = 0xFFFF6B6B;
+            MUTED = 0xFFA0A0A8, GREEN = 0xFF5BD68A, RED = 0xFFFF6B6B, YELLOW = 0xFFFFC857;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     // While it's on screen, check now and then that adb is still listening.
@@ -147,6 +147,8 @@ public class MainActivity extends Activity implements TunnelService.Listener {
             int adb = state.optInt("adb");
             String name = state.optString("name");
             col.addView(text(adb > 0 ? name + " · adb on port " + adb : name, 16, MUTED));
+            String relay = state.isNull("relay") ? null : state.optString("relay");
+            col.addView(text(relay == null ? "No relay yet" : "Relay " + host(relay), 14, MUTED));
             if (adb == 0) col.addView(text(adbOff(state.optJSONObject("wireless"), name), 16, RED));
             if (pairing) col.addView(pairing(state.optJSONObject("pair"), conf));
             JSONArray peers = peers();
@@ -244,11 +246,9 @@ public class MainActivity extends Activity implements TunnelService.Listener {
         TextView status = connections > 0
                 ? text("Connected · " + sessions + (sessions == 1 ? " open connection" : " open connections"), 16, GREEN)
                 : text("Not connected", 16, MUTED);
-        // White on the focus highlight, which would swallow the color.
-        status.setTextColor(new ColorStateList(new int[][] {{android.R.attr.state_focused}, {}},
-                new int[] {WHITE, status.getCurrentTextColor()}));
-        status.setDuplicateParentStateEnabled(true);
-        row.addView(status);
+        row.addView(onFocusWhite(status));
+        JSONArray paths = p.optJSONArray("paths");
+        for (int i = 0; paths != null && i < paths.length(); i++) row.addView(onFocusWhite(path(paths.optJSONObject(i))));
         row.setOnClickListener(v -> new AlertDialog.Builder(this)
                 .setTitle("Remove " + name + "?")
                 .setMessage("It'll be disconnected, and can't connect again until it pairs again.")
@@ -256,6 +256,31 @@ public class MainActivity extends Activity implements TunnelService.Listener {
                 .setNegativeButton("Keep", null)
                 .show());
         return row;
+    }
+
+    /** How a connection goes: "Direct · 192.168.1.7:41641 · 4 ms", or through which relay. */
+    private TextView path(JSONObject path) {
+        String addr = path.isNull("addr") ? null : path.optString("addr");
+        if (addr == null) return text("Finding a path…", 14, MUTED);
+        String rtt = " · " + path.optLong("rtt") + " ms";
+        return path.optBoolean("direct")
+                ? text("Direct · " + addr + rtt, 14, GREEN)
+                : text("Relayed via " + host(addr) + rtt, 14, YELLOW);
+    }
+
+    /** A relay URL as its host: https://relay.example.com./ is relay.example.com. */
+    private static String host(String url) {
+        String h = url.replaceFirst("^[a-z]+://", "");
+        while (h.endsWith("/") || h.endsWith(".")) h = h.substring(0, h.length() - 1);
+        return h;
+    }
+
+    /** White on the focus highlight, which would swallow the color. */
+    private static TextView onFocusWhite(TextView t) {
+        t.setTextColor(new ColorStateList(new int[][] {{android.R.attr.state_focused}, {}},
+                new int[] {WHITE, t.getCurrentTextColor()}));
+        t.setDuplicateParentStateEnabled(true);
+        return t;
     }
 
     private View button(String label, Runnable action) {

@@ -37,6 +37,7 @@ use std::{
 use anyhow::{Context as _, bail};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    TransportAddr,
     endpoint::{
         Builder, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, VarInt,
         presets,
@@ -829,10 +830,11 @@ impl Device {
         }
     }
 
-    /// `{"id", "name", "adb": port or 0, "wireless": {"paired", "error": null
-    /// or why turning on adb's TCP port failed}, "pair": null or {"text", "size",
-    /// "qr": size*size of '1' (dark) and '0'}, "peers": [{"id", "name",
-    /// "connections", "sessions"}]}`
+    /// `{"id", "name", "relay": home relay URL or null, "adb": port or 0,
+    /// "wireless": {"paired", "error": null or why turning on adb's TCP port
+    /// failed}, "pair": null or {"text", "size", "qr": size*size of '1' (dark)
+    /// and '0'}, "peers": [{"id", "name", "connections", "sessions", "paths"}]}`,
+    /// with a path per connection; see [`path_json`].
     fn json(&self) -> String {
         let state = self.state.lock().unwrap();
         let pair = match &state.token {
@@ -858,11 +860,15 @@ impl Device {
             .iter()
             .map(|(id, name)| {
                 let live = state.live.get(id);
+                let paths: Vec<String> = live
+                    .map(|l| l.conns.iter().map(|(_, c)| path_json(c)).collect())
+                    .unwrap_or_default();
                 format!(
-                    r#"{{"id":"{id}","name":{},"connections":{},"sessions":{}}}"#,
+                    r#"{{"id":"{id}","name":{},"connections":{},"sessions":{},"paths":[{}]}}"#,
                     json_str(name),
                     live.map_or(0, |l| l.conns.len()),
                     live.map_or(0, |l| l.streams),
+                    paths.join(","),
                 )
             })
             .collect();
@@ -871,14 +877,40 @@ impl Device {
             let error = w.error.as_deref().map_or("null".into(), json_str);
             format!(r#"{{"paired":{},"error":{error}}}"#, w.paired)
         };
+        let relay = self
+            .endpoint
+            .addr()
+            .relay_urls()
+            .next()
+            .map_or("null".into(), |u| json_str(u.as_str()));
         format!(
-            r#"{{"id":"{}","name":{},"adb":{},"wireless":{wireless},"pair":{pair},"peers":[{}]}}"#,
+            r#"{{"id":"{}","name":{},"relay":{relay},"adb":{},"wireless":{wireless},"pair":{pair},"peers":[{}]}}"#,
             self.endpoint.id(),
             json_str(&self.name),
             self.adb_port.load(Relaxed),
             peers.join(","),
         )
     }
+}
+
+/// The path a connection sends on: `{"direct": bool, "addr": the peer's IP
+/// address and port, the relay's URL, or null before one is chosen, "rtt": ms}`.
+fn path_json(conn: &Connection) -> String {
+    let paths = conn.paths();
+    let Some(path) = paths.iter().find(|p| p.is_selected()) else {
+        return r#"{"direct":false,"addr":null,"rtt":0}"#.into();
+    };
+    let addr = match path.remote_addr() {
+        TransportAddr::Ip(addr) => addr.to_string(),
+        TransportAddr::Relay(url) => url.to_string(),
+        other => other.to_string(),
+    };
+    format!(
+        r#"{{"direct":{},"addr":{},"rtt":{}}}"#,
+        path.is_ip(),
+        json_str(&addr),
+        path.rtt().as_millis()
+    )
 }
 
 /// Compares secrets in time that doesn't depend on where they differ.
@@ -1599,6 +1631,13 @@ mod tests {
         }
         assert!(
             dev.json().contains(r#""connections":1,"sessions":2"#),
+            "{}",
+            dev.json()
+        );
+        // Over loopback, with no relays, the path is direct.
+        assert!(
+            dev.json()
+                .contains(r#""paths":[{"direct":true,"addr":"127.0.0.1:"#),
             "{}",
             dev.json()
         );
