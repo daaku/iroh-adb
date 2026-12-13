@@ -1,0 +1,81 @@
+# iroh-adb
+
+adb to your Android TVs and phones from anywhere, pair once, connect forever.
+Powered by [iroh](https://iroh.computer).
+
+## Setup
+
+You need an existing adb connection to start.
+
+1. Install [the APK](https://github.com/daaku/iroh-adb/releases/latest/download/iroh-adb.apk):
+   `adb install iroh-adb.apk`
+2. `adb tcpip 5555`
+3. On the device, open Iroh ADB. It shows a QR code.
+4. On the computer, get `iroh-adb` from the
+   [releases](https://github.com/daaku/iroh-adb/releases/latest), or
+   `cargo install --path .`
+5. Scan the QR code and run the `iroh-adb pair ...` command it holds.
+6. Run `iroh-adb host`, or the [systemd unit](#systemd-unit) via
+   `systemctl --user enable --now iroh-adb`.
+   `adb devices` now lists the device.
+7. So it survives reboots: on the device, open Wireless debugging, "Pair
+   device with pairing code", and run `iroh-adb wireless <device-name> <code>`.
+
+After that, it works as long as both ends can reach the internet.
+
+## Private Relay
+
+If your connection feels slow, check if it's being relayed. If it is, [your
+own relay](https://docs.iroh.computer/concepts/relays#deploy-your-own-relay)
+can help.
+
+## Build
+
+Requirements: Rust with the Android targets (`rustup target add
+aarch64-linux-android armv7-linux-androideabi`), a JDK (17+), and an Android
+SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
+`build.sh` looks in `~/Android/Sdk` and `~/Android/jdk` unless
+`ANDROID_HOME` / `JAVA_HOME` say otherwise.
+
+    ./build.sh                  # build/iroh-adb.apk, arm64-v8a and armeabi-v7a
+    ABIS=x86_64 ./build.sh      # build/iroh-adb-x86_64.apk, for the emulator
+    ./build.sh install          # build for the connected device's ABI, install, open
+
+## How it works
+
+- **Two Rust files, one binary.** `main.rs` is the device side (`iroh-adb
+  device`), the computer's service (`host`), and pairing (`pair`). `adb.rs`
+  speaks just enough of adb's own protocols (pairing, its packets, TLS) to
+  pair with Wireless debugging and ask for `tcpip:5555`. The app
+  packs it as `lib/<abi>/libiroh_adb.so` and runs it as a child process: it
+  takes commands on stdin and prints its state as a line of JSON on stdout
+  each time something changes. It exits when stdin closes, so it can't
+  outlive the app. It computes the QR code too, so the app needs no QR
+  library.
+- **The app** is two Java files: `TunnelService` runs the process and tells it
+  when the network changes, and `MainActivity` draws the state, for remotes
+  and touch alike.
+- **Trust** is by iroh identity, the computer's public key. A connection
+  opens with one byte saying what it's for. Anyone can try to pair with a
+  token; only trusted identities get to adbd. Removing a computer closes its
+  connections.
+- **Tunnel tuning**: a 4 MiB stream receive window, 64 KiB copy buffers,
+  `TCP_NODELAY`, mimalloc, and closing connections only after both directions
+  finish. Peers are found through n0's DNS and, on the same network, mDNS.
+  The host keeps one QUIC connection per device and opens a stream per adb
+  connection. It closes the connection 30 seconds after adb last used it, so an
+  unused device isn't kept awake.
+
+## Test
+
+    cargo test
+
+`pair_then_tunnel_then_forget` runs a device and a computer over loopback:
+pairing with a bad token, an untrusted computer, single-use tokens, two adb
+sessions on one connection, half-close, and removal cutting a live connection.
+
+    cargo test -- --ignored
+
+checks `adb.rs` against the real adb: that its form of a public key is what
+`adb pubkey` makes of `~/.android/adbkey`, and that `adb pair` pairs with its
+SPAKE2, playing the device's side. adb is `$ADB`, else the SDK's.

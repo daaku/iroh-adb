@@ -1,0 +1,50 @@
+[package]
+name = "iroh-adb"
+version = "0.1.0"
+edition = "2024"
+description = "adb over iroh"
+
+[[bin]]
+name = "iroh-adb"
+path = "main.rs"
+
+[dependencies]
+anyhow = "1.0"
+curve25519-dalek = "5"
+iroh = "1.7"
+iroh-mdns-peer-lookup = "0.1"
+mimalloc = { version = "0.1", default-features = false }
+qrcode = { version = "0.15", default-features = false }
+rand_core = { version = "0.6", features = ["getrandom"] }
+rcgen = { version = "0.14", default-features = false, features = [
+  "crypto",
+  "ring",
+] }
+ring = "0.17"
+rsa = "0.9"
+rustls = { version = "0.23", default-features = false, features = [
+  "ring",
+  "std",
+] }
+tokio = { version = "1.54", features = [
+  "io-std",
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = [
+  "ring",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+# Not panic = "abort": on Android, iroh's DNS resolver and netdev try to reach
+# the JVM, and fall back by catching the panic when there's none, as in our
+# child process.

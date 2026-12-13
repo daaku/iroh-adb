@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep adb connected to devices paired with iroh-adb
+
+[Service]
+ExecStart=/usr/bin/iroh-adb host
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
