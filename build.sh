@@ -25,7 +25,7 @@ LLVM=$(echo "$NDK"/toolchains/llvm/prebuilt/*/bin)
 MIN_SDK=26
 TARGET_SDK=36
 VERSION_CODE=$(( $(date +%s) / 60 ))
-VERSION=$(git describe --always --dirty 2>/dev/null || echo dev)
+VERSION=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
 if [ -n "${KEYSTORE:-}" ]; then
   KS=$KEYSTORE
   : "${KEYSTORE_PASS:?KEYSTORE_PASS is the keystore's password}"
