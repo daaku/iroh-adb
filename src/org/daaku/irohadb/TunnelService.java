@@ -165,9 +165,13 @@ public class TunnelService extends Service {
         String bin = getApplicationInfo().nativeLibraryDir + "/libiroh_adb.so";
         String name = Settings.Global.getString(getContentResolver(), Settings.Global.DEVICE_NAME);
         if (name == null || name.isEmpty()) name = Build.MODEL;
+        // Relay settings live where adb push can put them, as the app's own
+        // files can't be reached without root: /sdcard/Android/data/<pkg>/files.
+        File ext = getExternalFilesDir(null);
+        File relays = new File(ext != null ? ext : getFilesDir(), "relay.env");
         Process p;
         try {
-            p = new ProcessBuilder(bin, "device", getFilesDir().getPath(), name).start();
+            p = new ProcessBuilder(bin, "device", getFilesDir().getPath(), name, relays.getPath()).start();
         } catch (IOException e) {
             Log.e(TAG, "starting the tunnel", e);
             exited(null);

@@ -27,7 +27,27 @@ After that, it works as long as both ends can reach the internet.
 
 If your connection feels slow, check if it's being relayed. If it is, [your
 own relay](https://docs.iroh.computer/concepts/relays#deploy-your-own-relay)
-can help.
+can help. Tell both ends about it in a `relay.env` file:
+
+    IROH_RELAY_URL=https://relay.example.com
+    IROH_RELAY_ACCESS_TOKEN=secret
+
+`IROH_RELAY_URL` replaces n0's relays, with more than one separated by commas.
+`IROH_RELAY_ACCESS_TOKEN` is only needed if your relay requires one, and only
+goes to these relays. These are the names iroh-relay itself reads, so the
+relay's own env file can serve.
+
+- **The computer** reads `~/.config/iroh-adb/relay.env` (next to its key), or
+  the same variables from the environment, which win.
+- **The device** reads it from the app's external files dir. Push it, then
+  restart the app:
+
+      adb push relay.env /sdcard/Android/data/org.daaku.irohadb/files/
+      adb shell am force-stop org.daaku.irohadb
+      adb shell am start -n org.daaku.irohadb/.MainActivity
+
+Both log the relays they use: `iroh-adb host` on stderr, the device in
+`adb logcat -s iroh-adb`.
 
 ## Build
 

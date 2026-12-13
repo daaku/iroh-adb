@@ -36,7 +36,7 @@ use std::{
 
 use anyhow::{Context as _, bail};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     endpoint::{
         Builder, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, VarInt,
         presets,
@@ -79,6 +79,9 @@ const HOST_TICK: Duration = Duration::from_secs(5);
 /// adb server probes for emulators.
 const FIRST_PORT: u16 = 5600;
 const MAX_NAME: usize = 64;
+/// Relay settings, as `KEY=VALUE` lines, in the config dir. The environment
+/// wins over it.
+const RELAY_FILE: &str = "relay.env";
 
 const USAGE: &str = "usage:
   iroh-adb host                     keep adb connected to every paired device
@@ -87,10 +90,15 @@ const USAGE: &str = "usage:
                                     every reboot: on the device, turn on Wireless
                                     debugging and open \"Pair device with pairing
                                     code\"; DEVICE is its name or port, CODE the code
-  iroh-adb device DIR NAME          the Android side, run by the app
+  iroh-adb device DIR NAME [FILE]   the Android side, run by the app
 
 The computer keeps its key and paired devices in $XDG_CONFIG_HOME/iroh-adb
-(~/.config/iroh-adb), or in $IROH_ADB_DIR. adb is $ADB, or adb on the PATH.";
+(~/.config/iroh-adb), or in $IROH_ADB_DIR. adb is $ADB, or adb on the PATH.
+
+To use your own relays in place of n0's, set IROH_RELAY_URL to them, separated
+by commas, and IROH_RELAY_ACCESS_TOKEN to their token if they need one. Either
+can instead be a KEY=VALUE line in relay.env in the config dir, or for the
+device, in the FILE the app gives.";
 
 #[tokio::main]
 async fn main() {
@@ -107,7 +115,10 @@ async fn main() {
             pair_command(id, token, &name).await
         }
         ["wireless", device, code] => wireless_command(device, code).await,
-        ["device", dir, name] => device(Path::new(dir), name).await,
+        ["device", dir, name] => {
+            device(Path::new(dir), name, &Path::new(dir).join(RELAY_FILE)).await
+        }
+        ["device", dir, name, file] => device(Path::new(dir), name, Path::new(file)).await,
         _ => usage(),
     };
     // Exit rather than return: a blocking read of stdin can't be cancelled and
@@ -143,9 +154,19 @@ fn builder(secret: SecretKey) -> Builder {
 
 /// An endpoint that finds peers through n0's DNS and, on the local network,
 /// mDNS. Only the device accepts connections, and only it announces itself.
-async fn endpoint(secret: SecretKey, accept: bool) -> anyhow::Result<Endpoint> {
+/// It uses the relays `relay_file` or the environment set, else n0's.
+async fn endpoint(secret: SecretKey, accept: bool, relay_file: &Path) -> anyhow::Result<Endpoint> {
     let alpns = if accept { vec![ALPN.to_vec()] } else { vec![] };
     let mut builder = builder(secret).alpns(alpns);
+    if let Some(relays) = relay_map(relay_file)? {
+        let urls: Vec<String> = relays
+            .urls::<Vec<_>>()
+            .iter()
+            .map(|u| u.to_string())
+            .collect();
+        eprintln!("using relays {}", urls.join(", "));
+        builder = builder.relay_mode(RelayMode::Custom(relays));
+    }
     // mDNS only finds peers on the same network, so it's optional: some
     // networks or Android builds won't let it bind.
     let mdns = iroh_mdns_peer_lookup::Options::new()
@@ -156,6 +177,86 @@ async fn endpoint(secret: SecretKey, accept: bool) -> anyhow::Result<Endpoint> {
         Err(e) => eprintln!("mDNS unavailable, only finding peers through n0's DNS: {e}"),
     }
     Ok(builder.bind().await?)
+}
+
+/// The relays set by IROH_RELAY_URL, with the token in IROH_RELAY_ACCESS_TOKEN
+/// (the name iroh-relay reads its own from, so one file can serve both), or
+/// `None` for n0's. Each is read from the environment, else from `file`.
+fn relay_map(file: &Path) -> anyhow::Result<Option<RelayMap>> {
+    let vars = read_env_file(file)?;
+    let get = |key: &str| -> Option<(String, String)> {
+        match std::env::var(key) {
+            Ok(v) if !v.trim().is_empty() => Some((v, format!("${key}"))),
+            _ => vars
+                .get(key)
+                .filter(|v| !v.is_empty())
+                .map(|v| (v.clone(), format!("{key} in {}", file.display()))),
+        }
+    };
+    let urls = match get("IROH_RELAY_URL") {
+        Some((value, source)) => relay_urls(&value, &source)?,
+        None => vec![],
+    };
+    let token = get("IROH_RELAY_ACCESS_TOKEN").map(|(token, _)| token.trim().to_string());
+    Ok(custom_relay_map(&urls, token.as_deref()))
+}
+
+/// Relay URLs, separated by commas; `source` says where they came from.
+fn relay_urls(value: &str, source: &str) -> anyhow::Result<Vec<RelayUrl>> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| {
+            url.parse()
+                .with_context(|| format!("invalid relay url {url:?} in {source}"))
+        })
+        .collect()
+}
+
+/// A relay map of just `urls`, or `None` to keep n0's. The token only goes to
+/// these relays.
+fn custom_relay_map(urls: &[RelayUrl], token: Option<&str>) -> Option<RelayMap> {
+    if urls.is_empty() {
+        return None;
+    }
+    let map = RelayMap::empty();
+    for url in urls {
+        let mut config = RelayConfig::from(url.clone());
+        if let Some(token) = token {
+            config = config.with_auth_token(token);
+        }
+        map.insert(url.clone(), Arc::new(config));
+    }
+    Some(map)
+}
+
+/// `KEY=VALUE` lines, as systemd's EnvironmentFile and iroh-relay read them:
+/// blank lines and `#` comments are skipped, and a value may be quoted. A
+/// missing file is the same as an empty one.
+fn read_env_file(path: &Path) -> anyhow::Result<HashMap<String, String>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut vars = HashMap::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else {
+            bail!("expected KEY=VALUE in {}: {line}", path.display());
+        };
+        let value = value.trim();
+        let value = [('"', '"'), ('\'', '\'')]
+            .iter()
+            .find_map(|(open, close)| value.strip_prefix(*open)?.strip_suffix(*close))
+            .unwrap_or(value);
+        vars.insert(key.trim().to_string(), value.to_string());
+    }
+    Ok(vars)
 }
 
 /// Loads the key in `dir`, creating it on first use.
@@ -285,7 +386,7 @@ async fn shutdown_signal() {
 /// see [`Device::wireless_enable`].
 ///
 /// It exits when stdin closes, so it doesn't outlive the app.
-async fn device(dir: &Path, name: &str) -> anyhow::Result<()> {
+async fn device(dir: &Path, name: &str, relay_file: &Path) -> anyhow::Result<()> {
     // iroh's DNS resolver and netdev look for a JVM, and fall back when they
     // find none by catching the panic: don't fill the log with it.
     let default_hook = std::panic::take_hook();
@@ -297,7 +398,7 @@ async fn device(dir: &Path, name: &str) -> anyhow::Result<()> {
             default_hook(info);
         }
     }));
-    let endpoint = endpoint(load_key(dir)?, true).await?;
+    let endpoint = endpoint(load_key(dir)?, true, relay_file).await?;
     let dev = Arc::new(Device::new(endpoint, dir, clean_name(name.as_bytes()))?);
     tokio::spawn(dev.clone().accept_loop());
     tokio::spawn(dev.clone().print_loop());
@@ -908,7 +1009,7 @@ async fn pair_command(id: &str, token: &str, name: &str) -> anyhow::Result<()> {
         bail!("invalid token: expected {TOKEN_LEN} hex digits");
     }
     let dir = config_dir();
-    let endpoint = endpoint(load_key(&dir)?, false).await?;
+    let endpoint = endpoint(load_key(&dir)?, false, &dir.join(RELAY_FILE)).await?;
     let res = pair(&endpoint, id, token, &clean_name(name.as_bytes())).await;
     endpoint.close().await;
     let mut device_name = res?;
@@ -976,7 +1077,7 @@ async fn wireless_command(device: &str, code: &str) -> anyhow::Result<()> {
         }
         _ => bail!("more than one device is called {device:?}; give its port"),
     };
-    let endpoint = endpoint(load_key(&dir)?, false).await?;
+    let endpoint = endpoint(load_key(&dir)?, false, &dir.join(RELAY_FILE)).await?;
     let res = async {
         let conn = timeout(DIAL_TIMEOUT, endpoint.connect(paired.id, ALPN))
             .await
@@ -1171,7 +1272,7 @@ struct Served {
 async fn host() -> anyhow::Result<()> {
     let dir = config_dir();
     let path = dir.join("devices");
-    let endpoint = endpoint(load_key(&dir)?, false).await?;
+    let endpoint = endpoint(load_key(&dir)?, false, &dir.join(RELAY_FILE)).await?;
     eprintln!(
         "iroh-adb host {}: devices from {}",
         endpoint.id(),
@@ -1394,7 +1495,7 @@ fn report<'a>(served: impl IntoIterator<Item = &'a mut Served>, msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroh::{RelayMode, address_lookup::memory::MemoryLookup};
+    use iroh::address_lookup::memory::MemoryLookup;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("iroh-adb-test-{name}-{}", std::process::id()));
@@ -1566,6 +1667,74 @@ mod tests {
         assert_eq!(clean_name(b" a\nb\"c\x00 "), "a b\"c");
         assert_eq!(clean_name(&[b'x'; 100]).len(), MAX_NAME);
         assert_eq!(json_str("a\"b\\c\n"), r#""a\"b\\c\u000a""#);
+    }
+
+    fn url(s: &str) -> RelayUrl {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn env_file_reads_key_value_lines() {
+        let path = temp_dir("env").join(RELAY_FILE);
+        assert!(read_env_file(&path).unwrap().is_empty());
+        fs::write(
+            &path,
+            "# relays\n\nIROH_RELAY_URL = https://a.example.com\nexport B=\"x y\"\nC='z'\nD=\n",
+        )
+        .unwrap();
+        let vars = read_env_file(&path).unwrap();
+        assert_eq!(vars["IROH_RELAY_URL"], "https://a.example.com");
+        assert_eq!(vars["B"], "x y");
+        assert_eq!(vars["C"], "z");
+        assert_eq!(vars["D"], "");
+        fs::write(&path, "not a setting\n").unwrap();
+        assert!(read_env_file(&path).is_err());
+    }
+
+    #[test]
+    fn relay_urls_are_comma_separated() {
+        let urls = relay_urls("https://a.example.com, ,https://b.example.com", "x").unwrap();
+        assert_eq!(
+            urls,
+            [url("https://a.example.com"), url("https://b.example.com")]
+        );
+        let err = relay_urls("not a url", "IROH_RELAY_URL in f").unwrap_err();
+        assert!(format!("{err:#}").contains("IROH_RELAY_URL in f"));
+    }
+
+    #[test]
+    fn relay_file_sets_relays_and_token() {
+        let dir = temp_dir("relay");
+        let path = dir.join(RELAY_FILE);
+        // The test's environment could set these, and would win.
+        if std::env::var_os("IROH_RELAY_URL").is_some() {
+            return;
+        }
+        assert!(relay_map(&path).unwrap().is_none());
+        fs::write(&path, "IROH_RELAY_URL=\n").unwrap();
+        assert!(relay_map(&path).unwrap().is_none());
+        fs::write(
+            &path,
+            "IROH_RELAY_URL=https://a.example.com\nIROH_RELAY_ACCESS_TOKEN=secret\n",
+        )
+        .unwrap();
+        let map = relay_map(&path).unwrap().unwrap();
+        assert_eq!(map.len(), 1);
+        let relay = map.get(&url("https://a.example.com")).unwrap();
+        if std::env::var_os("IROH_RELAY_ACCESS_TOKEN").is_none() {
+            assert_eq!(relay.auth_token.as_deref(), Some("secret"));
+        }
+        fs::write(&path, "IROH_RELAY_URL=nope\n").unwrap();
+        let err = relay_map(&path).unwrap_err();
+        assert!(format!("{err:#}").contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn no_token_leaves_relays_unauthenticated() {
+        assert!(custom_relay_map(&[], Some("secret")).is_none());
+        let a = url("https://a.example.com");
+        let map = custom_relay_map(std::slice::from_ref(&a), None).unwrap();
+        assert_eq!(map.get(&a).unwrap().auth_token, None);
     }
 
     #[test]
