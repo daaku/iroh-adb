@@ -87,8 +87,8 @@ SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
   `{"version":"v0.4.1"}`, the version being `git describe` of the build. The
   host logs each device's (`krikit: connected, app v0.4.1`) and keeps the last
   one in `~/.config/iroh-adb/devices`, a line `ID PORT VERSION NAME` each. The app
-  shows its own, and under each computer which versions its connections are
-  from: "connections: 2 from v0.4.1, 1 from v0.4.0".
+  shows its own after its name, and for each computer which versions its
+  connections are from: "Connected · 2 from v0.4.1, 1 from v0.4.0 · 3 adb sessions".
 - **Config migrations**: `~/.config/iroh-adb/version` says which release's
   format the files there are in; without it, they're v0.3.0's. On start, the
   host, `pair` and `wireless` run each migration from a later release in turn,

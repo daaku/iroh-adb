@@ -146,8 +146,8 @@ public class MainActivity extends Activity implements TunnelService.Listener {
         } else {
             int adb = state.optInt("adb");
             String name = state.optString("name");
-            col.addView(text("App " + state.optString("version"), 14, MUTED));
-            col.addView(text(adb > 0 ? name + " · adb on port " + adb : name, 16, MUTED));
+            String named = name + " · " + state.optString("version");
+            col.addView(text(adb > 0 ? named + " · adb on port " + adb : named, 16, MUTED));
             String relay = state.isNull("relay") ? null : state.optString("relay");
             col.addView(text(relay == null ? "No relay yet" : "Relay " + host(relay), 14, MUTED));
             if (adb == 0) col.addView(text(adbOff(state.optJSONObject("wireless"), name), 16, RED));
@@ -245,10 +245,10 @@ public class MainActivity extends Activity implements TunnelService.Listener {
         row.setBackground(background(0));
         row.addView(text(name, 20, WHITE));
         TextView status = connections > 0
-                ? text("Connected · " + sessions + (sessions == 1 ? " adb session" : " adb sessions"), 16, GREEN)
+                ? text("Connected · " + versions(p.optJSONArray("versions"))
+                        + " · " + sessions + (sessions == 1 ? " adb session" : " adb sessions"), 16, GREEN)
                 : text("Not connected", 16, MUTED);
         row.addView(onFocusWhite(status));
-        if (connections > 0) row.addView(onFocusWhite(text(versions(p.optJSONArray("versions")), 14, MUTED)));
         JSONArray paths = p.optJSONArray("paths");
         for (int i = 0; paths != null && i < paths.length(); i++) row.addView(onFocusWhite(path(paths.optJSONObject(i))));
         row.setOnClickListener(v -> new AlertDialog.Builder(this)
@@ -260,16 +260,16 @@ public class MainActivity extends Activity implements TunnelService.Listener {
         return row;
     }
 
-    /** Which versions a computer connects from: "connections: 2 from v0.4.1, 1 from v0.4.0". */
+    /** Which versions a computer's connections are from: "2 from v0.4.1, 1 from v0.4.0". */
     private static String versions(JSONArray versions) {
         java.util.Map<String, Integer> counts = new java.util.LinkedHashMap<>();
         for (int i = 0; versions != null && i < versions.length(); i++) {
             String v = versions.optString(i);
             counts.merge(v.equals("?") ? "an unknown version" : v, 1, Integer::sum);
         }
-        StringBuilder out = new StringBuilder("connections: ");
+        StringBuilder out = new StringBuilder();
         for (java.util.Map.Entry<String, Integer> e : counts.entrySet()) {
-            if (out.length() > "connections: ".length()) out.append(", ");
+            if (out.length() > 0) out.append(", ");
             out.append(e.getValue()).append(" from ").append(e.getKey());
         }
         return out.toString();
