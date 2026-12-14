@@ -58,12 +58,22 @@ use tokio::{
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// adb streams go through [`adb::Proxy`] at both ends.
-const ALPN: &[u8] = b"iroh-adb/3";
-/// What versions before 0.4 speak: the same, with adb's bytes copied as they are.
+/// Each connection starts with a [`STREAM_HELLO`], and adb streams go through
+/// [`adb::Proxy`] at both ends.
+const ALPN: &[u8] = b"iroh-adb/4";
+/// What 0.4.0 speaks: the same, without the hello.
+const ALPN_3: &[u8] = b"iroh-adb/3";
+/// What versions before 0.4 speak: no hello, and adb's bytes copied as they are.
 const ALPN_2: &[u8] = b"iroh-adb/2";
+/// This build, as `git describe` has it; see build.rs.
+const VERSION: &str = env!("IROH_ADB_VERSION");
 const STREAM_ADB: u8 = b'A';
 const STREAM_PAIR: u8 = b'P';
+/// A connection's first stream, from the computer. Each side sends a welcome
+/// header: a 4-byte big-endian length, then that much JSON, `{"version": ...}`.
+const STREAM_HELLO: u8 = b'H';
+/// More than a welcome header needs.
+const MAX_WELCOME: usize = 64 * 1024;
 /// Pair the device with its own Wireless debugging, with the code it shows.
 const STREAM_WIRELESS: u8 = b'W';
 /// The device closes a connection with this when it doesn't trust the peer.
@@ -176,7 +186,7 @@ fn builder(secret: SecretKey) -> Builder {
 /// It uses the relays `relay_file` or the environment set, else n0's.
 async fn endpoint(secret: SecretKey, accept: bool, relay_file: &Path) -> anyhow::Result<Endpoint> {
     let alpns = if accept {
-        vec![ALPN.to_vec(), ALPN_2.to_vec()]
+        vec![ALPN.to_vec(), ALPN_3.to_vec(), ALPN_2.to_vec()]
     } else {
         vec![]
     };
@@ -308,7 +318,7 @@ fn load_key(dir: &Path) -> anyhow::Result<SecretKey> {
 }
 
 /// Replaces `path` with `contents` all at once.
-fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
+fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, contents)?;
     fs::rename(tmp, path)
@@ -375,17 +385,81 @@ async fn pump(tcp: TcpStream, send: SendStream, recv: RecvStream) {
     let _ = tokio::join!(copy_to_noq(tcp_recv, send), copy_from_noq(recv, tcp_send));
 }
 
-/// Connects to a device, in the newest protocol it speaks.
-async fn dial(endpoint: &Endpoint, addr: impl Into<EndpointAddr>) -> anyhow::Result<Connection> {
-    let options = ConnectOptions::new().with_additional_alpns(vec![ALPN_2.to_vec()]);
-    let connecting = endpoint.connect_with_opts(addr, ALPN, options).await?;
-    Ok(connecting.await?)
+/// Connects to a device, in the newest protocol it speaks, returning the
+/// connection and the version of the device's app.
+async fn dial(
+    endpoint: &Endpoint,
+    addr: impl Into<EndpointAddr>,
+) -> anyhow::Result<(Connection, String)> {
+    let older = vec![ALPN_3.to_vec(), ALPN_2.to_vec()];
+    let options = ConnectOptions::new().with_additional_alpns(older);
+    let conn = endpoint
+        .connect_with_opts(addr, ALPN, options)
+        .await?
+        .await?;
+    if let Some(version) = alpn_version(conn.alpn()) {
+        return Ok((conn, version.into()));
+    }
+    let hello = async {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let mut req = vec![STREAM_HELLO];
+        req.extend_from_slice(&welcome());
+        send.write_all(&req).await?;
+        send.finish()?;
+        read_welcome(&mut recv).await
+    };
+    let version = timeout(SETUP_TIMEOUT, hello)
+        .await
+        .context("timed out waiting for the device's welcome")??;
+    Ok((conn, version))
+}
+
+/// The version of a peer that speaks a protocol without the hello.
+fn alpn_version(alpn: &[u8]) -> Option<&'static str> {
+    match alpn {
+        a if a == ALPN_3 => Some("v0.4.0"),
+        a if a == ALPN_2 => Some(FIRST_FORMAT),
+        _ => None,
+    }
+}
+
+/// This side's welcome header; see [`STREAM_HELLO`].
+fn welcome() -> Vec<u8> {
+    let json = format!(r#"{{"version":{}}}"#, json_str(VERSION));
+    let mut out = (json.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(json.as_bytes());
+    out
+}
+
+/// Reads the other side's welcome header, returning its version.
+async fn read_welcome(recv: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<String> {
+    let mut len = [0; 4];
+    recv.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_WELCOME {
+        bail!("a welcome header of {len} bytes is too long");
+    }
+    let mut json = vec![0; len];
+    recv.read_exact(&mut json).await?;
+    let fields = json_strings(&String::from_utf8_lossy(&json)).context("bad welcome header")?;
+    let version = fields.get("version").map(|v| clean_version(v));
+    Ok(version
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "unknown".into()))
+}
+
+/// A peer's version, made one word, to be a field of the `devices` file.
+fn clean_version(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_graphic())
+        .take(64)
+        .collect()
 }
 
 /// Joins adb's TCP connection and a stream: through an [`adb::Proxy`] if the
 /// connection's protocol has one at both ends, else as they are.
 async fn tunnel(conn: &Connection, tcp: TcpStream, send: SendStream, recv: RecvStream) {
-    if conn.alpn() != ALPN {
+    if conn.alpn() == ALPN_2 {
         return pump(tcp, send, recv).await;
     }
     tcp.set_nodelay(true).ok();
@@ -607,8 +681,15 @@ struct DeviceState {
 
 #[derive(Default)]
 struct Live {
-    conns: Vec<(u64, Connection)>,
+    conns: Vec<LiveConn>,
     streams: usize,
+}
+
+struct LiveConn {
+    key: u64,
+    conn: Connection,
+    /// The version of the computer's iroh-adb, once it's said.
+    version: Option<String>,
 }
 
 impl Device {
@@ -680,8 +761,9 @@ impl Device {
         state.trusted.retain(|(t, _)| *t != id);
         self.save(&state)?;
         if let Some(live) = state.live.remove(&id) {
-            for (_, conn) in live.conns {
-                conn.close(VarInt::from_u32(CLOSE_UNTRUSTED), b"not trusted");
+            for c in live.conns {
+                c.conn
+                    .close(VarInt::from_u32(CLOSE_UNTRUSTED), b"not trusted");
             }
         }
         Ok(())
@@ -704,9 +786,19 @@ impl Device {
     async fn serve(self: Arc<Self>, conn: Connection) {
         let peer = conn.remote_id();
         if !self.is_trusted(peer) {
-            // A stranger gets one stream, to pair, and a little time to read the reply.
-            if let Ok(Ok((send, recv))) = timeout(SETUP_TIMEOUT, conn.accept_bi()).await {
-                self.clone().stream(conn.clone(), send, recv).await;
+            // A stranger gets a hello and one more stream, to pair, and a
+            // little time to read the reply.
+            let mut served = false;
+            for _ in 0..2 {
+                let Ok(Ok((send, recv))) = timeout(SETUP_TIMEOUT, conn.accept_bi()).await else {
+                    break;
+                };
+                served = true;
+                if self.clone().stream(conn.clone(), 0, send, recv).await != Some(STREAM_HELLO) {
+                    break;
+                }
+            }
+            if served {
                 timeout(SETUP_TIMEOUT, conn.closed()).await.ok();
             }
             conn.close(VarInt::from_u32(CLOSE_UNTRUSTED), b"not trusted");
@@ -717,22 +809,21 @@ impl Device {
             let mut state = self.state.lock().unwrap();
             state.next_conn += 1;
             let key = state.next_conn;
-            state
-                .live
-                .entry(peer)
-                .or_default()
-                .conns
-                .push((key, conn.clone()));
+            state.live.entry(peer).or_default().conns.push(LiveConn {
+                key,
+                conn: conn.clone(),
+                version: alpn_version(conn.alpn()).map(Into::into),
+            });
             key
         };
         self.changed.notify_one();
         while let Ok((send, recv)) = conn.accept_bi().await {
-            tokio::spawn(self.clone().stream(conn.clone(), send, recv));
+            tokio::spawn(self.clone().stream(conn.clone(), key, send, recv));
         }
         {
             let mut state = self.state.lock().unwrap();
             if let Some(live) = state.live.get_mut(&peer) {
-                live.conns.retain(|(k, _)| *k != key);
+                live.conns.retain(|c| c.key != key);
                 if live.conns.is_empty() && live.streams == 0 {
                     state.live.remove(&peer);
                 }
@@ -741,16 +832,29 @@ impl Device {
         self.changed.notify_one();
     }
 
-    async fn stream(self: Arc<Self>, conn: Connection, send: SendStream, mut recv: RecvStream) {
+    /// Serves a stream of connection `key` (0 for a stranger's), returning
+    /// what it was for.
+    async fn stream(
+        self: Arc<Self>,
+        conn: Connection,
+        key: u64,
+        send: SendStream,
+        mut recv: RecvStream,
+    ) -> Option<u8> {
         let mut kind = [0];
         if !matches!(
             timeout(SETUP_TIMEOUT, recv.read_exact(&mut kind)).await,
             Ok(Ok(()))
         ) {
-            return;
+            return None;
         }
         let peer = conn.remote_id();
         match kind[0] {
+            STREAM_HELLO => {
+                if let Err(e) = self.hello(peer, key, send, recv).await {
+                    eprintln!("welcome from {peer}: {e:#}");
+                }
+            }
             STREAM_PAIR => {
                 if let Err(e) = self.pair(&conn, send, recv).await {
                     eprintln!("pairing with {peer}: {e:#}");
@@ -764,6 +868,28 @@ impl Device {
             }
             _ => conn.close(VarInt::from_u32(CLOSE_UNTRUSTED), b"not trusted"),
         }
+        Some(kind[0])
+    }
+
+    /// Takes a computer's welcome header, noting its version for connection
+    /// `key`, and sends this device's.
+    async fn hello(
+        &self,
+        peer: EndpointId,
+        key: u64,
+        mut send: SendStream,
+        mut recv: RecvStream,
+    ) -> anyhow::Result<()> {
+        let version = timeout(SETUP_TIMEOUT, read_welcome(&mut recv)).await??;
+        if let Some(live) = self.state.lock().unwrap().live.get_mut(&peer)
+            && let Some(c) = live.conns.iter_mut().find(|c| c.key == key)
+        {
+            c.version = Some(version);
+        }
+        self.changed.notify_one();
+        send.write_all(&welcome()).await?;
+        send.finish()?;
+        Ok(())
     }
 
     /// Request: the token, a length byte, and the computer's name.
@@ -966,11 +1092,12 @@ impl Device {
         }
     }
 
-    /// `{"id", "name", "relay": home relay URL or null, "adb": port or 0,
-    /// "wireless": {"paired", "error": null or why turning on adb's TCP port
-    /// failed}, "pair": null or {"text", "size", "qr": size*size of '1' (dark)
-    /// and '0'}, "peers": [{"id", "name", "connections", "sessions", "paths"}]}`,
-    /// with a path per connection; see [`path_json`].
+    /// `{"id", "name", "version", "relay": home relay URL or null, "adb": port
+    /// or 0, "wireless": {"paired", "error": null or why turning on adb's TCP
+    /// port failed}, "pair": null or {"text", "size", "qr": size*size of '1'
+    /// (dark) and '0'}, "peers": [{"id", "name", "connections", "sessions",
+    /// "versions", "paths"}]}`, with a version ("?" until it's said) and a path
+    /// per connection; see [`path_json`].
     fn json(&self) -> String {
         let state = self.state.lock().unwrap();
         let pair = match &state.token {
@@ -996,14 +1123,18 @@ impl Device {
             .iter()
             .map(|(id, name)| {
                 let live = state.live.get(id);
-                let paths: Vec<String> = live
-                    .map(|l| l.conns.iter().map(|(_, c)| path_json(c)).collect())
-                    .unwrap_or_default();
+                let conns = live.map_or(&[][..], |l| &l.conns[..]);
+                let paths: Vec<String> = conns.iter().map(|c| path_json(&c.conn)).collect();
+                let versions: Vec<String> = conns
+                    .iter()
+                    .map(|c| json_str(c.version.as_deref().unwrap_or("?")))
+                    .collect();
                 format!(
-                    r#"{{"id":"{id}","name":{},"connections":{},"sessions":{},"paths":[{}]}}"#,
+                    r#"{{"id":"{id}","name":{},"connections":{},"sessions":{},"versions":[{}],"paths":[{}]}}"#,
                     json_str(name),
-                    live.map_or(0, |l| l.conns.len()),
+                    conns.len(),
                     live.map_or(0, |l| l.streams),
+                    versions.join(","),
                     paths.join(","),
                 )
             })
@@ -1020,9 +1151,10 @@ impl Device {
             .next()
             .map_or("null".into(), |u| json_str(u.as_str()));
         format!(
-            r#"{{"id":"{}","name":{},"relay":{relay},"adb":{},"wireless":{wireless},"pair":{pair},"peers":[{}]}}"#,
+            r#"{{"id":"{}","name":{},"version":{},"relay":{relay},"adb":{},"wireless":{wireless},"pair":{pair},"peers":[{}]}}"#,
             self.endpoint.id(),
             json_str(&self.name),
+            json_str(VERSION),
             self.adb_port.load(Relaxed),
             peers.join(","),
         )
@@ -1052,6 +1184,82 @@ fn path_json(conn: &Connection) -> String {
 /// Compares secrets in time that doesn't depend on where they differ.
 fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The string fields of a flat JSON object, such as a welcome header. Other
+/// values are skipped; `None` if it isn't a JSON object.
+fn json_strings(text: &str) -> Option<HashMap<String, String>> {
+    let mut chars = text.trim().chars().peekable();
+    let skip_ws = |c: &mut std::iter::Peekable<std::str::Chars>| {
+        while c.next_if(|c| c.is_whitespace()).is_some() {}
+    };
+    fn string(c: &mut std::iter::Peekable<std::str::Chars>) -> Option<String> {
+        let mut s = String::new();
+        loop {
+            match c.next()? {
+                '"' => return Some(s),
+                '\\' => match c.next()? {
+                    'n' => s.push('\n'),
+                    't' => s.push('\t'),
+                    'r' => s.push('\r'),
+                    'b' => s.push('\u{8}'),
+                    'f' => s.push('\u{c}'),
+                    'u' => {
+                        let hex: String = (0..4).filter_map(|_| c.next()).collect();
+                        let code = u32::from_str_radix(&hex, 16).ok()?;
+                        s.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                    }
+                    other => s.push(other),
+                },
+                ch => s.push(ch),
+            }
+        }
+    }
+    let mut fields = HashMap::new();
+    if chars.next()? != '{' {
+        return None;
+    }
+    loop {
+        skip_ws(&mut chars);
+        match chars.next()? {
+            '}' => break,
+            '"' => {}
+            _ => return None,
+        }
+        let key = string(&mut chars)?;
+        skip_ws(&mut chars);
+        if chars.next()? != ':' {
+            return None;
+        }
+        skip_ws(&mut chars);
+        if chars.next_if_eq(&'"').is_some() {
+            fields.insert(key, string(&mut chars)?);
+        } else {
+            // Any other value, nested ones too, up to the comma or brace after it.
+            let mut depth = 0;
+            while let Some(&ch) = chars.peek() {
+                match ch {
+                    '"' => {
+                        chars.next();
+                        string(&mut chars)?;
+                        continue;
+                    }
+                    '{' | '[' => depth += 1,
+                    '}' | ']' if depth > 0 => depth -= 1,
+                    ',' | '}' if depth == 0 => break,
+                    _ => {}
+                }
+                chars.next();
+            }
+        }
+        skip_ws(&mut chars);
+        match chars.next()? {
+            ',' => {}
+            '}' => break,
+            _ => return None,
+        }
+    }
+    Some(fields)
 }
 
 fn json_str(s: &str) -> String {
@@ -1098,12 +1306,22 @@ fn hostname() -> String {
         .unwrap_or_else(|| "computer".into())
 }
 
-/// A paired device, as kept in the `devices` file: `ID PORT NAME` per line.
+/// A paired device, as kept in the `devices` file: `ID PORT VERSION NAME` per
+/// line, VERSION being the one its app last said, one word; see [`clean_version`].
 #[derive(Clone, Debug, PartialEq)]
 struct Paired {
     id: EndpointId,
     port: u16,
     name: String,
+    version: String,
+}
+
+impl Paired {
+    /// The same device, on the same port, with the same name: what the host
+    /// serves doesn't change with the version.
+    fn same_place(&self, other: &Paired) -> bool {
+        (self.id, self.port, &self.name) == (other.id, other.port, &other.name)
+    }
 }
 
 fn read_devices(path: &Path) -> anyhow::Result<Vec<Paired>> {
@@ -1114,11 +1332,12 @@ fn read_devices(path: &Path) -> anyhow::Result<Vec<Paired>> {
     };
     let mut devices = vec![];
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let mut parts = line.splitn(3, ' ');
+        let mut parts = line.splitn(4, ' ');
         let parsed = (|| {
             Some(Paired {
                 id: parts.next()?.parse().ok()?,
                 port: parts.next()?.parse().ok()?,
+                version: Some(parts.next()?).filter(|v| !v.is_empty())?.to_string(),
                 name: parts.next().unwrap_or("").to_string(),
             })
         })();
@@ -1133,19 +1352,101 @@ fn read_devices(path: &Path) -> anyhow::Result<Vec<Paired>> {
 fn write_devices(path: &Path, devices: &[Paired]) -> io::Result<()> {
     let text: String = devices
         .iter()
-        .map(|d| format!("{} {} {}\n", d.id, d.port, d.name))
+        .map(|d| format!("{} {} {} {}\n", d.id, d.port, d.version, d.name))
         .collect();
     write_atomic(path, &text)
 }
 
-/// Asks a device to trust us, returning its name.
+/// The `version` file says which iroh-adb's format the files in the config
+/// directory are in. Without it, they're as [`FIRST_FORMAT`] left them.
+const VERSION_FILE: &str = "version";
+/// The format before there was a `version` file.
+const FIRST_FORMAT: &str = "v0.3.0";
+
+/// Takes the `devices` file in one format and gives it back in the next.
+type Migration = fn(&[u8]) -> anyhow::Result<Vec<u8>>;
+
+/// Each migration, with the version whose format it brings the files to, in
+/// order. The last version is the current format.
+const MIGRATIONS: &[(&str, Migration)] = &[("v0.5.0", devices_with_versions)];
+
+/// v0.5.0 keeps each device's version: `ID PORT NAME` becomes
+/// `ID PORT VERSION NAME`, with v0.3.0 for the version, as it's unknown.
+fn devices_with_versions(old: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let text = std::str::from_utf8(old).context("the devices file isn't text")?;
+    let mut new = String::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut parts = line.splitn(3, ' ');
+        let (Some(id), Some(port)) = (parts.next(), parts.next()) else {
+            bail!("bad line: {line}");
+        };
+        let name = parts.next().unwrap_or("");
+        new.push_str(&format!("{id} {port} {FIRST_FORMAT} {name}\n"));
+    }
+    Ok(new.into_bytes())
+}
+
+/// `v1.2.3` as (1, 2, 3).
+fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
+    let mut nums = v.strip_prefix('v')?.splitn(3, '.').map(|n| n.parse().ok());
+    Some((nums.next()??, nums.next()??, nums.next()??))
+}
+
+/// Brings the config directory's files to the current format, applying the
+/// migrations after the version in its `version` file, if any.
+fn migrate(dir: &Path) -> anyhow::Result<()> {
+    let version_file = dir.join(VERSION_FILE);
+    let stored = match fs::read_to_string(&version_file) {
+        Ok(text) => text.trim().to_string(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => FIRST_FORMAT.into(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", version_file.display())),
+    };
+    let from = parse_version(&stored)
+        .with_context(|| format!("{} says {stored:?}, not a version", version_file.display()))?;
+    let current = MIGRATIONS.last().map_or(FIRST_FORMAT, |(v, _)| v);
+    if from > parse_version(current).unwrap() {
+        bail!(
+            "{} is from iroh-adb {stored}, newer than this one, {VERSION}; update it",
+            dir.display()
+        );
+    }
+    if stored == current {
+        return Ok(());
+    }
+
+    let path = dir.join("devices");
+    let mut devices = match fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    for (version, migration) in MIGRATIONS {
+        if parse_version(version).unwrap() <= from {
+            continue;
+        }
+        if let Some(bytes) = &devices {
+            let migrated = migration(bytes)
+                .with_context(|| format!("bringing {} to {version}", path.display()))?;
+            devices = Some(migrated);
+        }
+    }
+    fs::create_dir_all(dir)?;
+    if let Some(bytes) = devices {
+        write_atomic(&path, bytes)?;
+    }
+    write_atomic(&version_file, format!("{current}\n"))?;
+    eprintln!("brought {} from {stored} to {current}", dir.display());
+    Ok(())
+}
+
+/// Asks a device to trust us, returning its name and its app's version.
 async fn pair(
     endpoint: &Endpoint,
     addr: impl Into<EndpointAddr>,
     token: &str,
     name: &str,
-) -> anyhow::Result<String> {
-    let conn = timeout(DIAL_TIMEOUT, dial(endpoint, addr))
+) -> anyhow::Result<(String, String)> {
+    let (conn, version) = timeout(DIAL_TIMEOUT, dial(endpoint, addr))
         .await
         .context("timed out reaching the device")??;
     let reply = async {
@@ -1168,7 +1469,7 @@ async fn pair(
     }
     let res = res.context("timed out waiting for the device")?;
     conn.close(VarInt::from_u32(0), b"paired");
-    res
+    Ok((res?, version))
 }
 
 async fn pair_command(id: &str, token: &str, name: &str) -> anyhow::Result<()> {
@@ -1177,10 +1478,11 @@ async fn pair_command(id: &str, token: &str, name: &str) -> anyhow::Result<()> {
         bail!("invalid token: expected {TOKEN_LEN} hex digits");
     }
     let dir = config_dir();
+    migrate(&dir)?;
     let endpoint = endpoint(load_key(&dir)?, false, &dir.join(RELAY_FILE)).await?;
     let res = pair(&endpoint, id, token, &clean_name(name.as_bytes())).await;
     endpoint.close().await;
-    let mut device_name = res?;
+    let (mut device_name, version) = res?;
     if device_name.is_empty() {
         device_name = id.fmt_short().to_string();
     }
@@ -1190,6 +1492,7 @@ async fn pair_command(id: &str, token: &str, name: &str) -> anyhow::Result<()> {
     let port = match devices.iter_mut().find(|d| d.id == id) {
         Some(d) => {
             d.name = device_name.clone();
+            d.version = version.clone();
             d.port
         }
         None => {
@@ -1205,13 +1508,14 @@ async fn pair_command(id: &str, token: &str, name: &str) -> anyhow::Result<()> {
                 id,
                 port,
                 name: device_name.clone(),
+                version: version.clone(),
             });
             port
         }
     };
     write_devices(&path, &devices)?;
     println!(
-        "Paired with {device_name}. With `iroh-adb host` running, adb lists it as {}.",
+        "Paired with {device_name}, app {version}. With `iroh-adb host` running, adb lists it as {}.",
         serial(&device_name, port)
     );
     Ok(())
@@ -1221,6 +1525,7 @@ async fn pair_command(id: &str, token: &str, name: &str) -> anyhow::Result<()> {
 /// TCP port by itself.
 async fn wireless_command(device: &str, code: &str) -> anyhow::Result<()> {
     let dir = config_dir();
+    migrate(&dir)?;
     let devices = read_devices(&dir.join("devices"))?;
     let found: Vec<&Paired> = devices
         .iter()
@@ -1247,7 +1552,7 @@ async fn wireless_command(device: &str, code: &str) -> anyhow::Result<()> {
     };
     let endpoint = endpoint(load_key(&dir)?, false, &dir.join(RELAY_FILE)).await?;
     let res = async {
-        let conn = timeout(DIAL_TIMEOUT, dial(&endpoint, paired.id))
+        let (conn, _) = timeout(DIAL_TIMEOUT, dial(&endpoint, paired.id))
             .await
             .context("timed out reaching the device")??;
         let (mut send, mut recv) = conn.open_bi().await?;
@@ -1333,6 +1638,8 @@ struct Remote {
     connecting: AtomicBool,
     /// It was found to speak only [`ALPN_2`], and that was said.
     old_app: AtomicBool,
+    /// The version its app said on the last connection.
+    version: Mutex<Option<String>>,
     /// What adb calls it; see [`serial`].
     serial: String,
 }
@@ -1350,12 +1657,17 @@ impl Remote {
             reachable: AtomicBool::new(true),
             connecting: AtomicBool::new(false),
             old_app: AtomicBool::new(false),
+            version: Mutex::new(None),
             serial,
         }
     }
 
     fn serial(&self) -> String {
         self.serial.clone()
+    }
+
+    fn version(&self) -> Option<String> {
+        self.version.lock().unwrap().clone()
     }
 
     /// Opens an adb stream, over the open connection if there is one.
@@ -1367,11 +1679,12 @@ impl Remote {
         let conn = match guard.as_ref().filter(|c| c.close_reason().is_none()) {
             Some(conn) => conn.clone(),
             None => {
-                let conn = timeout(DIAL_TIMEOUT, dial(endpoint, self.addr.clone()))
+                let (conn, version) = timeout(DIAL_TIMEOUT, dial(endpoint, self.addr.clone()))
                     .await
                     .context("timed out")??;
+                *self.version.lock().unwrap() = Some(version);
                 tokio::spawn(warn_if_not_direct(conn.clone(), self.paired.name.clone()));
-                if conn.alpn() != ALPN && !self.old_app.swap(true, Relaxed) {
+                if conn.alpn() == ALPN_2 && !self.old_app.swap(true, Relaxed) {
                     eprintln!(
                         "{}: its app is older than 0.4; update it for faster installs, push and pull",
                         self.paired.name
@@ -1448,6 +1761,7 @@ struct Served {
 
 async fn host() -> anyhow::Result<()> {
     let dir = config_dir();
+    migrate(&dir)?;
     let path = dir.join("devices");
     let endpoint = endpoint(load_key(&dir)?, false, &dir.join(RELAY_FILE)).await?;
     eprintln!(
@@ -1478,7 +1792,7 @@ async fn host() -> anyhow::Result<()> {
             wanted = read_devices(&path)?;
             busy_ports.clear();
             served.retain(|_, s| {
-                let keep = wanted.contains(&s.remote.paired);
+                let keep = wanted.iter().any(|w| w.same_place(&s.remote.paired));
                 if !keep {
                     eprintln!("{}: removed", s.remote.paired.name);
                     s.listener.abort();
@@ -1530,6 +1844,27 @@ async fn host() -> anyhow::Result<()> {
                     }
                 }
             }
+        }
+
+        // Keep the version each device's app said in the devices file.
+        let mut seen = false;
+        for p in &mut wanted {
+            if let Some(v) = served.get(&p.id).and_then(|s| s.remote.version())
+                && v != p.version
+            {
+                p.version = v;
+                seen = true;
+            }
+        }
+        if seen {
+            // From the file as it is, so a device paired meanwhile isn't lost.
+            let mut devices = read_devices(&path)?;
+            for d in &mut devices {
+                if let Some(w) = wanted.iter().find(|w| w.id == d.id) {
+                    d.version = w.version.clone();
+                }
+            }
+            write_devices(&path, &devices)?;
         }
 
         for s in served.values() {
@@ -1611,12 +1946,15 @@ async fn reconcile_adb(adb: &str, served: &mut HashMap<EndpointId, Served>) {
             Some(state) => {
                 s.offline = 0;
                 s.failures = 0;
-                let msg = match state {
-                    "device" => "connected",
-                    "unauthorized" => "waiting for you to allow debugging on the device",
-                    other => other,
+                let msg = match (state, s.remote.version()) {
+                    ("device", Some(v)) => format!("connected, app {v}"),
+                    ("device", None) => "connected".into(),
+                    ("unauthorized", _) => {
+                        "waiting for you to allow debugging on the device".into()
+                    }
+                    (other, _) => other.into(),
                 };
-                report([&mut *s], msg);
+                report([&mut *s], &msg);
             }
             None => reconnect = true,
         }
@@ -1684,7 +2022,7 @@ mod tests {
     /// Endpoints that only talk over loopback, finding each other in `lookup`.
     async fn local_endpoint(lookup: &MemoryLookup, accept: bool) -> Endpoint {
         let alpns = if accept {
-            vec![ALPN.to_vec(), ALPN_2.to_vec()]
+            vec![ALPN.to_vec(), ALPN_3.to_vec(), ALPN_2.to_vec()]
         } else {
             vec![]
         };
@@ -1745,6 +2083,7 @@ mod tests {
             id: dev_ep.id(),
             port: 0,
             name: "tv".into(),
+            version: FIRST_FORMAT.into(),
         };
         let remote = Remote::new(paired, dev_ep.id().into());
         let (conn, mut send, mut recv) = remote.open(&host_ep).await.unwrap();
@@ -1757,7 +2096,7 @@ mod tests {
         let t = token(&dev);
         assert_eq!(
             pair(&host_ep, dev_ep.id(), &t, "lap\ntop").await.unwrap(),
-            "tv"
+            ("tv".into(), VERSION.into())
         );
         assert!(pair(&host_ep, dev_ep.id(), &t, "laptop").await.is_err());
         assert!(dev.is_trusted(host_ep.id()));
@@ -1783,6 +2122,10 @@ mod tests {
             "{}",
             dev.json()
         );
+        // Each side knows the other's version from its welcome header.
+        let versions = format!(r#""versions":[{}]"#, json_str(VERSION));
+        assert!(dev.json().contains(&versions), "{}", dev.json());
+        assert_eq!(remote.version().as_deref(), Some(VERSION));
         // Over loopback, with no relays, the path is direct.
         assert!(
             dev.json()
@@ -2018,21 +2361,23 @@ mod tests {
         assert!(pull < Duration::from_secs(2), "pull took {pull:?}");
     }
 
-    /// A new computer speaks the old protocol to a device that only has it.
+    /// A new computer speaks the old protocols to devices that only have them,
+    /// and knows them for the versions that did. The newest, with its welcome
+    /// headers, is in `pair_then_tunnel_then_forget`.
     #[tokio::test]
     async fn dials_old_devices_in_their_protocol() {
         let lookup = MemoryLookup::new();
-        let new = local_endpoint(&lookup, true).await;
-        let old = local_endpoint(&lookup, false).await;
-        old.set_alpns(vec![ALPN_2.to_vec()]);
         let host = local_endpoint(&lookup, false).await;
-        for (device, alpn) in [(&new, ALPN), (&old, ALPN_2)] {
+        for (alpn, version) in [(ALPN_3, "v0.4.0"), (ALPN_2, "v0.3.0")] {
+            let old = local_endpoint(&lookup, false).await;
+            old.set_alpns(vec![alpn.to_vec()]);
             let accept = async {
-                let conn = device.accept().await.unwrap().await.unwrap();
+                let conn = old.accept().await.unwrap().await.unwrap();
                 conn.alpn().to_vec()
             };
-            let (conn, accepted) = tokio::join!(dial(&host, device.id()), accept);
-            assert_eq!(conn.unwrap().alpn(), alpn);
+            let (dialed, accepted) = tokio::join!(dial(&host, old.id()), accept);
+            let (conn, said) = dialed.unwrap();
+            assert_eq!((conn.alpn(), said.as_str()), (alpn, version));
             assert_eq!(accepted, alpn);
         }
     }
@@ -2050,6 +2395,26 @@ mod tests {
     }
 
     #[test]
+    fn welcome_headers_are_read() {
+        let fields =
+            json_strings(r#" { "n": 1, "x": {"y": [1, "}"]}, "version" : "v1\"\u00e9" } "#);
+        assert_eq!(fields.unwrap()["version"], "v1\"é");
+        assert!(json_strings("[]").is_none());
+        assert!(json_strings(r#"{"a":"b""#).is_none());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mine = welcome();
+        assert_eq!(
+            u32::from_be_bytes(mine[..4].try_into().unwrap()) as usize,
+            mine.len() - 4
+        );
+        assert_eq!(rt.block_on(read_welcome(&mut &mine[..])).unwrap(), VERSION);
+        let huge = (MAX_WELCOME as u32 + 1).to_be_bytes();
+        assert!(rt.block_on(read_welcome(&mut &huge[..])).is_err());
+    }
+
+    #[test]
     fn devices_file_round_trips() {
         let path = temp_dir("devices").join("devices");
         let devices = vec![
@@ -2057,15 +2422,61 @@ mod tests {
                 id: SecretKey::generate().public(),
                 port: 5600,
                 name: "Living room".into(),
+                version: "v0.4.0-3-gabc1234-dirty".into(),
             },
             Paired {
                 id: SecretKey::generate().public(),
                 port: 5601,
                 name: String::new(),
+                version: FIRST_FORMAT.into(),
             },
         ];
         write_devices(&path, &devices).unwrap();
         assert_eq!(read_devices(&path).unwrap(), devices);
+    }
+
+    #[test]
+    fn config_migrates_once() {
+        let dir = temp_dir("migrate");
+        let (a, b) = (
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+        );
+        // As v0.3.0 and v0.4.0 wrote it, with no version file.
+        fs::write(
+            dir.join("devices"),
+            format!("{a} 5600 Living room\n{b} 5601\n"),
+        )
+        .unwrap();
+        migrate(&dir).unwrap();
+        let current = MIGRATIONS.last().unwrap().0;
+        assert_eq!(
+            fs::read_to_string(dir.join(VERSION_FILE)).unwrap(),
+            format!("{current}\n")
+        );
+        let want = format!("{a} 5600 v0.3.0 Living room\n{b} 5601 v0.3.0 \n");
+        assert_eq!(fs::read_to_string(dir.join("devices")).unwrap(), want);
+        let devices = read_devices(&dir.join("devices")).unwrap();
+        assert_eq!(
+            (devices[0].name.as_str(), devices[0].version.as_str()),
+            ("Living room", "v0.3.0")
+        );
+        assert_eq!(devices[1].name, "");
+        // Up to date, it's left alone.
+        migrate(&dir).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("devices")).unwrap(), want);
+
+        // A newer iroh-adb's files, or a version file that isn't one, stop it.
+        fs::write(dir.join(VERSION_FILE), "v99.0.0\n").unwrap();
+        assert!(migrate(&dir).is_err());
+        fs::write(dir.join(VERSION_FILE), "latest\n").unwrap();
+        assert!(migrate(&dir).is_err());
+
+        // A new install, with no devices yet, just gets the version file.
+        let fresh = temp_dir("fresh");
+        migrate(&fresh).unwrap();
+        assert!(!fresh.join("devices").exists());
+        assert!(fresh.join(VERSION_FILE).exists());
     }
 
     #[test]

@@ -80,6 +80,18 @@ SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
   opens with one byte saying what it's for. Anyone can try to pair with a
   token; only trusted identities get to adbd. Removing a computer closes its
   connections.
+- **Versions**: a connection's first stream is a hello, where each side sends
+  a welcome header, a 4-byte big-endian length and then that much JSON,
+  `{"version":"v0.4.1"}`, the version being `git describe` of the build. The
+  host logs each device's (`krikit: connected, app v0.4.1`) and keeps the last
+  one in `~/.config/iroh-adb/devices`, a line `ID PORT VERSION NAME` each. The app
+  shows its own, and under each computer which versions its connections are
+  from: "connections: 2 from v0.4.1, 1 from v0.4.0".
+- **Config migrations**: `~/.config/iroh-adb/version` says which release's
+  format the files there are in; without it, they're v0.3.0's. On start, the
+  host, `pair` and `wireless` run each migration from a later release in turn,
+  rewriting the `devices` file, then write the current version. A config from a
+  newer iroh-adb than the one running is an error, not a guess.
 - **Local acknowledgements**: without the `delayed_ack` feature, which few
   devices have, adb sends a packet and waits for the other end's OKAY before
   the next, so through a relay 400ms away a stream moves 64 KiB-1 MiB per
@@ -87,9 +99,10 @@ SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
   packets: one OKAYs its adb's writes at once and sends them on, up to 8 MiB
   per stream ahead; the other hands them to its adb one at a time, as adb
   expects, and its adb's OKAYs go back to make room for more. This speeds up
-  every stream: installs, push, pull, logcat. Both ends need it, so it's a
-  new protocol, `iroh-adb/3`; with an older device or computer they fall back
-  to `iroh-adb/2`, which copies the bytes as they are. Anything that isn't
+  every stream: installs, push, pull, logcat. Both ends need it, so it needs
+  `iroh-adb/3` or newer; `/4` adds the hello. With an older device or computer
+  they fall back to `iroh-adb/3`, which is 0.4.0, or `iroh-adb/2`, before it,
+  which copies the bytes as they are. Anything that isn't
   plain adb, like TLS after STLS, is passed on as it is.
 - **Tunnel tuning**: a 16 MiB stream receive window and 64 MiB send window,
   64 KiB copy buffers, `TCP_NODELAY`, mimalloc, and closing connections only
