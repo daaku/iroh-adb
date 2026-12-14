@@ -151,15 +151,18 @@ public class MainActivity extends Activity implements TunnelService.Listener {
             String relay = state.isNull("relay") ? null : state.optString("relay");
             col.addView(text(relay == null ? "No relay yet" : "Relay " + host(relay), 14, MUTED));
             if (adb == 0) col.addView(text(adbOff(state.optJSONObject("wireless"), name), 16, RED));
-            if (pairing) col.addView(pairing(state.optJSONObject("pair"), conf));
             JSONArray peers = peers();
+            if (pairing) col.addView(pairing(state.optJSONObject("pair"), conf));
+            // Cancel goes under the code, so the D-pad's focus on it keeps the
+            // code in view, however many devices are paired.
+            if (pairing && peers.length() > 0) col.addView(button("Cancel", this::back));
             if (peers.length() > 0) {
                 TextView h = text("Paired devices", 20, WHITE);
                 h.setTypeface(Typeface.DEFAULT_BOLD);
                 h.setPadding(0, dp(24), 0, dp(8));
                 col.addView(h);
                 for (int i = 0; i < peers.length(); i++) col.addView(peer(peers.optJSONObject(i)));
-                col.addView(pairing ? button("Cancel", this::back) : button("Pair Device", () -> {
+                if (!pairing) col.addView(button("Pair Device", () -> {
                     pairing = true;
                     TunnelService.send(this, "pair");
                     render();
@@ -181,6 +184,8 @@ public class MainActivity extends Activity implements TunnelService.Listener {
         // Keep D-pad focus where it was, as rows are redrawn.
         View again = focus == null ? null : scroll.findViewWithTag(focus);
         if (again != null) again.requestFocus();
+        // The code is at the top: show it, after focus has scrolled where it would.
+        if (pairing) scroll.post(() -> scroll.scrollTo(0, 0));
     }
 
     /** The QR code, beside its instructions when there's room, else above them. */
