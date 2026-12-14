@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "iroh-adb"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "curve25519-dalek",

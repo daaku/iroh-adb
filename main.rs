@@ -65,8 +65,8 @@ const ALPN: &[u8] = b"iroh-adb/4";
 const ALPN_3: &[u8] = b"iroh-adb/3";
 /// What versions before 0.4 speak: no hello, and adb's bytes copied as they are.
 const ALPN_2: &[u8] = b"iroh-adb/2";
-/// This build, as `git describe` has it; see build.rs.
-const VERSION: &str = env!("IROH_ADB_VERSION");
+/// This build: Cargo.toml's version.
+const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const STREAM_ADB: u8 = b'A';
 const STREAM_PAIR: u8 = b'P';
 /// A connection's first stream, from the computer. Each side sends a welcome

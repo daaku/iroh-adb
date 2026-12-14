@@ -97,7 +97,7 @@ reconnects within seconds (`adb devices`, or the host's log shows
   connections.
 - **Versions**: a connection's first stream is a hello, where each side sends
   a welcome header, a 4-byte big-endian length and then that much JSON,
-  `{"version":"v0.4.1"}`, the version being `git describe` of the build. The
+  `{"version":"v0.4.1"}`, the version being Cargo.toml's. The
   host logs each device's (`krikit: connected, app v0.4.1`) and keeps the last
   one in `~/.config/iroh-adb/devices`, a line `ID PORT VERSION NAME` each. The app
   shows its own after its name, and for each computer which versions its
