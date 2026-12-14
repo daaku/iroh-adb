@@ -13,7 +13,8 @@ You need an existing adb connection to start.
 3. On the device, open Iroh ADB. It shows a QR code.
 4. On the computer, get `iroh-adb` from the
    [releases](https://github.com/daaku/iroh-adb/releases/latest), or
-   `cargo install --path .`
+   `cargo install --path .`, or on Arch, `cd arch && makepkg -si`, which
+   packages this checkout's own release build.
 5. Scan the QR code and run the `iroh-adb pair ...` command it holds.
 6. Run `iroh-adb host`, or the [systemd unit](#systemd-unit) via
    `systemctl --user enable --now iroh-adb`.
@@ -60,6 +61,7 @@ SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
     ./build.sh                  # build/iroh-adb.apk, arm64-v8a and armeabi-v7a
     ABIS=x86_64 ./build.sh      # build/iroh-adb-x86_64.apk, for the emulator
     ./build.sh install          # build for the connected device's ABI, install, open
+    cd arch && makepkg -si      # the computer's side as an Arch package, built here
 
 ## How it works
 

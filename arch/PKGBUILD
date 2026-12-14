@@ -1,0 +1,33 @@
+# Packages this checkout as built here, with nothing fetched from the
+# releases: `makepkg -si` in this directory runs `cargo build --release` in
+# the checkout and packs target/release/iroh-adb, so it's the same binary
+# `cargo build --release` leaves there. The version is `git describe`'s:
+# 0.5.0 at a tag, 0.5.0.r2.gabc1234 after it, .dirty with uncommitted changes.
+pkgname=iroh-adb
+pkgver=$(
+  git -C "$startdir/.." describe --tags --dirty |
+    sed 's/^v//; s/-\([0-9]*\)-g/.r\1.g/; s/-/./g'
+)
+pkgrel=1
+pkgdesc='adb to your Android TVs and phones from anywhere, over iroh'
+arch=(x86_64 aarch64)
+url=https://github.com/daaku/iroh-adb
+license=(MIT)
+depends=(android-tools gcc-libs glibc)
+makedepends=(cargo git)
+provides=(iroh-adb-bin)
+conflicts=(iroh-adb-bin)
+replaces=(iroh-adb-bin)
+options=(!debug !lto)
+
+build() {
+  cd "$startdir/.."
+  cargo build --release --locked
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm0755 target/release/iroh-adb "$pkgdir/usr/bin/iroh-adb"
+  install -Dm0644 iroh-adb.service "$pkgdir/usr/lib/systemd/user/iroh-adb.service"
+  install -Dm0644 license "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

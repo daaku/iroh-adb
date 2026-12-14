@@ -1,2 +1,4 @@
 /target/
 /build/
+/arch/src/
+/arch/pkg/
