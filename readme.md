@@ -67,9 +67,14 @@ SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
 ## Remote APK Update
 
 ```
-adb push iroh-adb.apk /data/local/tmp/
-adb shell 'setsid pm install -r /data/local/tmp/iroh-adb.apk'
+adb install -r iroh-adb.apk
 ```
+
+Installing restarts the app and with it the tunnel you are installing over,
+so adb never hears back and reports `failed to install` after about half a
+minute. The install has happened: the app starts itself again and the device
+reconnects within seconds (`adb devices`, or the host's log shows
+`connected, app v…` with the new version).
 
 ## How it works
 
