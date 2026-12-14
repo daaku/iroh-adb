@@ -17,10 +17,11 @@ You need an existing adb connection to start.
    packages this checkout's own release build.
 5. Scan the QR code and run the `iroh-adb pair ...` command it holds.
 6. Run `iroh-adb host`, or the [systemd unit](#systemd-unit) via
-   `systemctl --user enable --now iroh-adb`.
+   (_only once_)`systemctl --user enable --now iroh-adb`.
    `adb devices` now lists the device.
-7. So it survives reboots: on the device, open Wireless debugging, "Pair
-   device with pairing code", and run `iroh-adb wireless <device-name> <code>`.
+7. _Only once_, so it survives reboots: on the device, open Wireless debugging,
+   "Pair device with pairing code", and run `iroh-adb wireless <device-name>
+   <code>`.
 
 After that, it works as long as both ends can reach the internet.
 
@@ -62,6 +63,13 @@ SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
     ABIS=x86_64 ./build.sh      # build/iroh-adb-x86_64.apk, for the emulator
     ./build.sh install          # build for the connected device's ABI, install, open
     cd arch && makepkg -si      # the computer's side as an Arch package, built here
+
+## Remote APK Update
+
+```
+adb push iroh-adb.apk /data/local/tmp/
+adb shell 'setsid pm install -r /data/local/tmp/iroh-adb.apk'
+```
 
 ## How it works
 
