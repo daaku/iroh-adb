@@ -1,5 +1,8 @@
-//! Turning on adb's TCP port from the device itself, without root, so it
-//! survives reboots.
+//! adb's own protocols, as far as the tunnel needs them: its packets, parsed
+//! without IO, and [`Proxy`], which acknowledges writes at each end of the
+//! tunnel so a stream isn't held to one packet per round trip (see
+//! "Acknowledging writes locally" below); and turning on adb's TCP port from
+//! the device itself, without root, so it survives reboots.
 //!
 //! `adb tcpip 5555` asks adbd to listen on port 5555, until the next reboot.
 //! Wireless debugging (Android 11+) lets any client whose key is paired with
@@ -23,6 +26,7 @@
 //! 127.0.0.1 in the range the kernel picks them from.
 
 use std::{
+    collections::{HashMap, VecDeque},
     fs,
     future::Future,
     io::{self, Write as _},
@@ -255,58 +259,633 @@ where
 
 // ---------------------------------------------------------------------------
 // adb packets
+//
+// A packet is a header of six little-endian words, then `len` bytes of data:
+//
+//     cmd, arg0, arg1, len, check (the bytes of data summed), magic (!cmd)
+//
+// (AOSP packages/modules/adb/protocol.txt.) [`Decoder`] parses them without
+// doing any IO: bytes go in as they arrive, whole packets come out.
 
-const A_CNXN: u32 = 0x4e58_4e43;
-const A_OPEN: u32 = 0x4e45_504f;
-const A_OKAY: u32 = 0x5941_4b4f;
-const A_CLSE: u32 = 0x4553_4c43;
-const A_WRTE: u32 = 0x4554_5257;
-const A_STLS: u32 = 0x534c_5453;
+pub const A_CNXN: u32 = 0x4e58_4e43;
+pub const A_OPEN: u32 = 0x4e45_504f;
+pub const A_OKAY: u32 = 0x5941_4b4f;
+pub const A_CLSE: u32 = 0x4553_4c43;
+pub const A_WRTE: u32 = 0x4554_5257;
+pub const A_STLS: u32 = 0x534c_5453;
 const A_VERSION: u32 = 0x0100_0001;
 const A_STLS_VERSION: u32 = 0x0100_0000;
-const MAX_PAYLOAD: u32 = 1024 * 1024;
+/// The most data adb puts in a packet.
+pub const MAX_PAYLOAD: u32 = 1024 * 1024;
+pub const HEADER_LEN: usize = 24;
 
-struct Packet {
-    cmd: u32,
-    arg0: u32,
-    data: Vec<u8>,
+/// A packet's header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub cmd: u32,
+    pub arg0: u32,
+    pub arg1: u32,
+    pub len: u32,
+    /// The sum of the data's bytes. adb stopped checking it in version
+    /// 0x01000001, and some senders leave it 0, so it's kept as sent.
+    pub check: u32,
 }
 
-async fn write_packet(
+impl Header {
+    pub fn decode(b: &[u8; HEADER_LEN], max_payload: u32) -> Result<Header, DecodeError> {
+        let word = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        let h = Header {
+            cmd: word(0),
+            arg0: word(1),
+            arg1: word(2),
+            len: word(3),
+            check: word(4),
+        };
+        if word(5) != !h.cmd {
+            return Err(DecodeError::BadMagic(h.cmd));
+        }
+        if h.len > max_payload {
+            return Err(DecodeError::TooLong(h.len));
+        }
+        Ok(h)
+    }
+
+    pub fn encode(&self) -> [u8; HEADER_LEN] {
+        let mut b = [0; HEADER_LEN];
+        let words = [
+            self.cmd, self.arg0, self.arg1, self.len, self.check, !self.cmd,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            b[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        b
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Packet {
+    pub cmd: u32,
+    pub arg0: u32,
+    pub arg1: u32,
+    pub check: u32,
+    pub data: Vec<u8>,
+}
+
+impl Packet {
+    pub fn new(cmd: u32, arg0: u32, arg1: u32, data: Vec<u8>) -> Self {
+        let check = data.iter().fold(0u32, |s, b| s.wrapping_add(*b as u32));
+        Packet {
+            cmd,
+            arg0,
+            arg1,
+            check,
+            data,
+        }
+    }
+
+    pub fn header(&self) -> Header {
+        Header {
+            cmd: self.cmd,
+            arg0: self.arg0,
+            arg1: self.arg1,
+            len: self.data.len() as u32,
+            check: self.check,
+        }
+    }
+
+    /// Appends the packet, as sent, to `out`.
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.header().encode());
+        out.extend_from_slice(&self.data);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodeError {
+    /// The magic word isn't the command's complement: not an adb packet.
+    BadMagic(u32),
+    /// More data than any adb sends.
+    TooLong(u32),
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecodeError::BadMagic(cmd) => write!(f, "not an adb packet (command {cmd:08x})"),
+            DecodeError::TooLong(len) => write!(f, "adb packet of {len} bytes is too long"),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// Where the decoder is in the stream.
+#[derive(Clone, Copy, Debug)]
+enum DecodeState {
+    /// Between packets, waiting for a header.
+    Header,
+    /// Past this header, waiting for its data.
+    Data(Header),
+}
+
+/// An incremental parser for a stream of adb packets, with no IO of its
+/// own: [`feed`](Decoder::feed) it bytes as they arrive, and take whole
+/// packets out with [`decode`](Decoder::decode).
+pub struct Decoder {
+    state: DecodeState,
+    buf: Vec<u8>,
+    /// How much of `buf` has been parsed.
+    pos: usize,
+    max_payload: u32,
+}
+
+impl Decoder {
+    pub fn new(max_payload: u32) -> Self {
+        Decoder {
+            state: DecodeState::Header,
+            buf: Vec::new(),
+            pos: 0,
+            max_payload,
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        // Drop what's parsed once it's most of the buffer, so each byte is
+        // moved a bounded number of times.
+        if self.pos > 0 && self.pos >= self.buf.len() / 2 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// The next whole packet, or `None` until more bytes are fed. After an
+    /// error the decoder stays where it was, at the bad header.
+    pub fn decode(&mut self) -> Result<Option<Packet>, DecodeError> {
+        loop {
+            let avail = &self.buf[self.pos..];
+            match self.state {
+                DecodeState::Header => {
+                    let Some(bytes) = avail.first_chunk::<HEADER_LEN>() else {
+                        return Ok(None);
+                    };
+                    let header = Header::decode(bytes, self.max_payload)?;
+                    self.pos += HEADER_LEN;
+                    self.state = DecodeState::Data(header);
+                }
+                DecodeState::Data(h) => {
+                    let Some(data) = avail.get(..h.len as usize) else {
+                        return Ok(None);
+                    };
+                    let packet = Packet {
+                        cmd: h.cmd,
+                        arg0: h.arg0,
+                        arg1: h.arg1,
+                        check: h.check,
+                        data: data.to_vec(),
+                    };
+                    self.pos += h.len as usize;
+                    self.state = DecodeState::Header;
+                    return Ok(Some(packet));
+                }
+            }
+        }
+    }
+
+    /// The bytes fed but not yet returned as a packet, from the start of the
+    /// packet under way, so the stream can be handed to something else.
+    pub fn take_rest(&mut self) -> Vec<u8> {
+        let mut start = self.pos;
+        if let DecodeState::Data(_) = self.state {
+            start -= HEADER_LEN;
+        }
+        let rest = self.buf[start..].to_vec();
+        *self = Decoder::new(self.max_payload);
+        rest
+    }
+}
+
+pub(crate) async fn write_packet(
     w: &mut (impl AsyncWrite + Unpin),
     cmd: u32,
     arg0: u32,
     arg1: u32,
     data: &[u8],
 ) -> io::Result<()> {
-    let sum = data.iter().fold(0u32, |s, b| s.wrapping_add(*b as u32));
-    let mut buf = Vec::with_capacity(24 + data.len());
-    for word in [cmd, arg0, arg1, data.len() as u32, sum, !cmd] {
-        buf.extend_from_slice(&word.to_le_bytes());
-    }
-    buf.extend_from_slice(data);
+    let mut buf = Vec::with_capacity(HEADER_LEN + data.len());
+    Packet::new(cmd, arg0, arg1, data.to_vec()).encode(&mut buf);
     w.write_all(&buf).await?;
     w.flush().await
 }
 
-async fn read_packet(r: &mut (impl AsyncRead + Unpin)) -> io::Result<Packet> {
-    let mut h = [0; 24];
+/// Reads exactly one packet, and nothing past it.
+pub(crate) async fn read_packet(r: &mut (impl AsyncRead + Unpin)) -> io::Result<Packet> {
+    let mut h = [0; HEADER_LEN];
     r.read_exact(&mut h).await?;
-    let word = |i: usize| u32::from_le_bytes(h[i * 4..i * 4 + 4].try_into().unwrap());
-    let (cmd, len) = (word(0), word(3));
-    if word(5) != !cmd || len > MAX_PAYLOAD {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "not an adb packet",
-        ));
-    }
-    let mut data = vec![0; len as usize];
+    let h = Header::decode(&h, MAX_PAYLOAD)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut data = vec![0; h.len as usize];
     r.read_exact(&mut data).await?;
     Ok(Packet {
-        cmd,
-        arg0: word(1),
+        cmd: h.cmd,
+        arg0: h.arg0,
+        arg1: h.arg1,
+        check: h.check,
         data,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Acknowledging writes locally
+//
+// Without the delayed_ack feature, which few devices have, each adb stream
+// sends a WRTE and waits for the other end's OKAY before sending the next,
+// so a stream moves one packet per round trip. Over a tunnel with a long
+// round trip, that, and not the tunnel, limits push, pull, and installs.
+//
+// So both ends of the tunnel run a [`Proxy`] between adb and the tunnel. One
+// end answers its adb's WRTE with an OKAY at once, and sends the WRTE on.
+// The other end hands WRTEs to its adb one at a time, as adb expects, and
+// sends adb's real OKAYs back, where they tell the first end the data is
+// through. Up to [`Proxy`]'s window of data per stream can be on its way.
+//
+//     adb server ⇄ Proxy ⇄ tunnel ⇄ Proxy ⇄ adbd
+//
+// Either end does either job, for the data its adb sends and receives.
+
+/// One adb stream, as a [`Proxy`] sees it, by its local adb's id for it.
+#[derive(Default)]
+struct Stream {
+    /// The far adb's id for the stream, from its writes.
+    far_id: u32,
+    /// The lengths of writes sent on, that the far adb hasn't acknowledged.
+    unconfirmed: VecDeque<usize>,
+    in_flight: usize,
+    /// Writes the local adb is waiting for an OKAY for, held back while the
+    /// window is full.
+    owed: usize,
+    /// Writes (and then perhaps the CLSE) for the local adb, after the one
+    /// it has.
+    pending: VecDeque<Packet>,
+    /// The local adb has a write it hasn't acknowledged yet.
+    delivering: bool,
+    /// The far adb closed it; it's forgotten once `pending` is delivered.
+    far_closed: bool,
+    /// The local adb closed it; it's forgotten once the far adb has
+    /// acknowledged what's in flight, so its OKAYs don't reach the local adb.
+    local_closed: bool,
+}
+
+/// What both adbs' CNXN said about acknowledging writes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode {
+    /// Before both CNXNs: everything is passed on as it is.
+    Undecided {
+        local: Option<bool>,
+        far: Option<bool>,
+    },
+    /// The proxy acknowledges writes.
+    Acking,
+    /// Both have delayed_ack, and do it themselves, so the bytes are passed
+    /// on as they are.
+    Raw,
+}
+
+/// One direction of the connection: the bytes from the local adb, or from
+/// the tunnel.
+struct Direction {
+    decoder: Decoder,
+    /// Not parsed any more: after STLS, or when it didn't start like adb.
+    raw: bool,
+    /// A packet has been parsed, so a bad one is an error, not another protocol.
+    started: bool,
+}
+
+impl Direction {
+    fn new() -> Self {
+        Direction {
+            decoder: Decoder::new(PROXY_MAX_PAYLOAD),
+            raw: false,
+            started: false,
+        }
+    }
+}
+
+/// adb's limit, with room for a future one, as a bigger packet is passed on
+/// fine.
+const PROXY_MAX_PAYLOAD: u32 = 16 * MAX_PAYLOAD;
+
+/// Bytes waiting to be written, from the front.
+#[derive(Default)]
+pub struct Outbox {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl Outbox {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Takes `n` written bytes off the front.
+    pub fn consume(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos == self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
+    }
+
+    fn extend(&mut self, bytes: &[u8]) {
+        if self.pos > 0 && self.pos >= self.buf.len() / 2 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn push(&mut self, p: &Packet) {
+        self.extend(&p.header().encode());
+        self.extend(&p.data);
+    }
+}
+
+/// The adb protocol between a local adb (adbd on the device, the adb server
+/// on the computer) and the tunnel, acknowledging the local adb's writes
+/// itself. It does no IO: bytes read from either side go in with
+/// [`recv_local`](Proxy::recv_local) and [`recv_tunnel`](Proxy::recv_tunnel),
+/// and what to write to each comes out in [`to_local`](Proxy::to_local) and
+/// [`to_tunnel`](Proxy::to_tunnel).
+///
+/// It only changes anything once both adbs have said CNXN without
+/// delayed_ack. A stream that starts with something other than adb's
+/// packets, or switches to TLS, is passed on as it is from then on; both ends
+/// of the tunnel see the same bytes, so they agree on that.
+pub struct Proxy {
+    local: Direction,
+    tunnel: Direction,
+    pub to_local: Outbox,
+    pub to_tunnel: Outbox,
+    mode: Mode,
+    streams: HashMap<u32, Stream>,
+    /// How much of a stream's data may be acknowledged before the far adb has it.
+    window: usize,
+}
+
+impl Proxy {
+    pub fn new(window: usize) -> Self {
+        Proxy {
+            local: Direction::new(),
+            tunnel: Direction::new(),
+            to_local: Outbox::default(),
+            to_tunnel: Outbox::default(),
+            mode: Mode::Undecided {
+                local: None,
+                far: None,
+            },
+            streams: HashMap::new(),
+            window,
+        }
+    }
+
+    pub fn recv_local(&mut self, bytes: &[u8]) -> Result<(), DecodeError> {
+        self.receive(true, bytes)
+    }
+
+    pub fn recv_tunnel(&mut self, bytes: &[u8]) -> Result<(), DecodeError> {
+        self.receive(false, bytes)
+    }
+
+    /// Whether every write from the tunnel is with the local adb, so the
+    /// connection to it may be closed once [`to_local`](Proxy::to_local) is written.
+    pub fn delivered(&self) -> bool {
+        self.streams.values().all(|s| s.pending.is_empty())
+    }
+
+    fn receive(&mut self, from_local: bool, bytes: &[u8]) -> Result<(), DecodeError> {
+        let (dir, out) = if from_local {
+            (&mut self.local, &mut self.to_tunnel)
+        } else {
+            (&mut self.tunnel, &mut self.to_local)
+        };
+        if dir.raw {
+            out.extend(bytes);
+            return Ok(());
+        }
+        dir.decoder.feed(bytes);
+        loop {
+            let dir = if from_local {
+                &mut self.local
+            } else {
+                &mut self.tunnel
+            };
+            let packet = match dir.decoder.decode() {
+                Ok(Some(p)) => p,
+                Ok(None) => return Ok(()),
+                Err(e) if dir.started => return Err(e),
+                // Not adb: pass it on as it is.
+                Err(_) => {
+                    self.raw(from_local);
+                    return Ok(());
+                }
+            };
+            dir.started = true;
+            let stls = packet.cmd == A_STLS;
+            if from_local {
+                self.local_packet(packet);
+            } else {
+                self.tunnel_packet(packet);
+            }
+            // What follows STLS is TLS, which only the adbs can read.
+            if stls {
+                self.raw(from_local);
+                return Ok(());
+            }
+        }
+    }
+
+    /// Passes the rest of a direction on as it is.
+    fn raw(&mut self, from_local: bool) {
+        let (dir, out) = if from_local {
+            (&mut self.local, &mut self.to_tunnel)
+        } else {
+            (&mut self.tunnel, &mut self.to_local)
+        };
+        dir.raw = true;
+        out.extend(&dir.decoder.take_rest());
+    }
+
+    fn cnxn(&mut self, from_local: bool, p: &Packet) {
+        let Mode::Undecided { mut local, mut far } = self.mode else {
+            return;
+        };
+        let delayed_ack = has_feature(&p.data, "delayed_ack");
+        if from_local {
+            local = Some(delayed_ack);
+        } else {
+            far = Some(delayed_ack);
+        }
+        self.mode = match (local, far) {
+            (Some(true), Some(true)) => {
+                self.raw(true);
+                self.raw(false);
+                Mode::Raw
+            }
+            (Some(_), Some(_)) => Mode::Acking,
+            _ => Mode::Undecided { local, far },
+        };
+    }
+
+    /// A packet from the local adb.
+    fn local_packet(&mut self, p: Packet) {
+        if p.cmd == A_CNXN {
+            self.to_tunnel.push(&p);
+            return self.cnxn(true, &p);
+        }
+        if self.mode != Mode::Acking {
+            return self.to_tunnel.push(&p);
+        }
+        // arg0 is the local adb's id for the stream.
+        let id = p.arg0;
+        match p.cmd {
+            // Its own stream, or its OKAY to one the far adb opened.
+            A_OPEN => {
+                self.streams.entry(id).or_default();
+            }
+            A_OKAY => {
+                let s = self.streams.entry(id).or_default();
+                if s.delivering {
+                    s.delivering = false;
+                    // The real OKAY goes on, to free the far end's window,
+                    // and the next write for it comes off the queue.
+                    self.to_tunnel.push(&p);
+                    return self.deliver(id);
+                }
+            }
+            A_WRTE => {
+                let window = self.window;
+                let Some(s) = self.streams.get_mut(&id).filter(|s| !s.local_closed) else {
+                    return self.to_tunnel.push(&p);
+                };
+                s.far_id = p.arg1;
+                s.unconfirmed.push_back(p.data.len());
+                s.in_flight += p.data.len();
+                self.to_tunnel.push(&p);
+                if s.in_flight <= window || s.unconfirmed.len() == 1 {
+                    self.to_local.push(&Packet::new(A_OKAY, p.arg1, id, vec![]));
+                } else {
+                    s.owed += 1;
+                }
+                return;
+            }
+            // It's done with the stream: what's queued for it can go.
+            A_CLSE => {
+                if let Some(s) = self.streams.get_mut(&id) {
+                    s.pending.clear();
+                    s.delivering = false;
+                    s.owed = 0;
+                    s.local_closed = true;
+                    if s.unconfirmed.is_empty() {
+                        self.streams.remove(&id);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.to_tunnel.push(&p);
+    }
+
+    /// A packet from the tunnel.
+    fn tunnel_packet(&mut self, p: Packet) {
+        if p.cmd == A_CNXN {
+            self.to_local.push(&p);
+            return self.cnxn(false, &p);
+        }
+        if self.mode != Mode::Acking {
+            return self.to_local.push(&p);
+        }
+        // arg1 is the local adb's id for the stream.
+        let id = p.arg1;
+        let Some(s) = self.streams.get_mut(&id) else {
+            // A stream it isn't tracking: an OPEN, or stragglers after a CLSE.
+            return self.to_local.push(&p);
+        };
+        match p.cmd {
+            // Written before the far adb heard the local one closed it.
+            A_WRTE if s.local_closed => {}
+            A_WRTE => {
+                s.pending.push_back(p);
+                if !s.delivering {
+                    self.deliver(id);
+                }
+            }
+            // The far adb has a write this end acknowledged already.
+            A_OKAY if !s.unconfirmed.is_empty() => {
+                let len = s.unconfirmed.pop_front().unwrap();
+                s.in_flight -= len;
+                if s.local_closed && s.unconfirmed.is_empty() {
+                    self.streams.remove(&id);
+                } else if s.owed > 0 && s.in_flight <= self.window {
+                    s.owed -= 1;
+                    let ok = Packet::new(A_OKAY, s.far_id, id, vec![]);
+                    self.to_local.push(&ok);
+                }
+            }
+            A_CLSE if s.local_closed => {
+                self.streams.remove(&id);
+                self.to_local.push(&p);
+            }
+            // Its writes won't be acknowledged now. Its CLSE goes after
+            // whatever writes the local adb hasn't had yet.
+            A_CLSE => {
+                s.unconfirmed.clear();
+                s.in_flight = 0;
+                s.owed = 0;
+                s.far_closed = true;
+                s.pending.push_back(p);
+                if !s.delivering {
+                    self.deliver(id);
+                }
+            }
+            _ => self.to_local.push(&p),
+        }
+    }
+
+    /// Hands the local adb the next write queued for stream `id`, if it has
+    /// none outstanding, and a CLSE once the writes before it are through.
+    fn deliver(&mut self, id: u32) {
+        let Some(s) = self.streams.get_mut(&id) else {
+            return;
+        };
+        while !s.delivering
+            && let Some(p) = s.pending.pop_front()
+        {
+            s.delivering = p.cmd == A_WRTE;
+            self.to_local.push(&p);
+        }
+        if s.far_closed && s.pending.is_empty() && !s.delivering {
+            self.streams.remove(&id);
+        }
+    }
+}
+
+/// Whether a CNXN's banner, `<kind>::<props>;features=a,b`, lists `feature`.
+fn has_feature(banner: &[u8], feature: &str) -> bool {
+    let banner = String::from_utf8_lossy(banner);
+    let props = banner.split_once("::").map_or(&*banner, |(_, props)| props);
+    props
+        .trim_end_matches('\0')
+        .split(';')
+        .filter_map(|prop| prop.strip_prefix("features="))
+        .any(|list| list.split(',').any(|f| f == feature))
 }
 
 /// Says CNXN, and if the answer is Wireless debugging's STLS, agrees to TLS.
@@ -725,6 +1304,276 @@ mod tests {
         assert_eq!(a.finish(&b.msg).unwrap(), b.finish(&a.msg).unwrap());
         let c = Spake2::new(Role::Server, b"654321");
         assert_ne!(a.finish(&c.msg).unwrap(), c.finish(&a.msg).unwrap());
+    }
+
+    fn packets(bytes: &[u8]) -> Vec<Packet> {
+        let mut d = Decoder::new(PROXY_MAX_PAYLOAD);
+        d.feed(bytes);
+        let mut out = vec![];
+        while let Some(p) = d.decode().unwrap() {
+            out.push(p);
+        }
+        assert!(d.take_rest().is_empty(), "a partial packet is left");
+        out
+    }
+
+    fn encode(ps: &[Packet]) -> Vec<u8> {
+        let mut out = vec![];
+        for p in ps {
+            p.encode(&mut out);
+        }
+        out
+    }
+
+    /// Takes what's waiting in an outbox, as packets.
+    fn take(out: &mut Outbox) -> Vec<Packet> {
+        let ps = packets(out.as_slice());
+        out.consume(out.len());
+        ps
+    }
+
+    fn pkt(cmd: u32, arg0: u32, arg1: u32, data: &[u8]) -> Packet {
+        Packet::new(cmd, arg0, arg1, data.to_vec())
+    }
+
+    fn okay(arg0: u32, arg1: u32) -> Packet {
+        pkt(A_OKAY, arg0, arg1, b"")
+    }
+
+    fn wrte(arg0: u32, arg1: u32, len: usize) -> Packet {
+        pkt(A_WRTE, arg0, arg1, &vec![arg0 as u8; len])
+    }
+
+    const HOST_CNXN: &[u8] = b"host::features=shell_v2,cmd,stat_v2\0";
+    const DEVICE_CNXN: &[u8] = b"device::ro.product.name=x;features=shell_v2,cmd";
+
+    /// A proxy past the CNXNs, acknowledging writes.
+    fn acking(window: usize) -> Proxy {
+        let mut p = Proxy::new(window);
+        p.recv_local(&encode(&[pkt(A_CNXN, A_VERSION, MAX_PAYLOAD, HOST_CNXN)]))
+            .unwrap();
+        p.recv_tunnel(&encode(&[pkt(A_CNXN, A_VERSION, MAX_PAYLOAD, DEVICE_CNXN)]))
+            .unwrap();
+        take(&mut p.to_local);
+        take(&mut p.to_tunnel);
+        assert_eq!(p.mode, Mode::Acking);
+        p
+    }
+
+    #[test]
+    fn decoder_takes_bytes_in_any_pieces() {
+        let ps = vec![
+            pkt(A_CNXN, A_VERSION, MAX_PAYLOAD, HOST_CNXN),
+            okay(1, 2),
+            wrte(3, 4, 70_000),
+            pkt(A_CLSE, 3, 4, b""),
+        ];
+        let bytes = encode(&ps);
+        for piece in [1, 7, 24, 25, 4096, bytes.len()] {
+            let mut d = Decoder::new(MAX_PAYLOAD);
+            let mut got = vec![];
+            for chunk in bytes.chunks(piece) {
+                d.feed(chunk);
+                while let Some(p) = d.decode().unwrap() {
+                    got.push(p);
+                }
+            }
+            assert_eq!(got, ps, "fed {piece} bytes at a time");
+        }
+        // The checksum is kept as sent, even when it's wrong.
+        let mut odd = okay(1, 2);
+        odd.check = 99;
+        assert_eq!(packets(&encode(std::slice::from_ref(&odd))), [odd]);
+    }
+
+    #[test]
+    fn decoder_rejects_what_isnt_adb() {
+        let mut d = Decoder::new(MAX_PAYLOAD);
+        d.feed(&[7; 30]);
+        assert!(matches!(d.decode(), Err(DecodeError::BadMagic(_))));
+        // ...and gives back everything, to pass on as it is.
+        assert_eq!(d.take_rest(), [7; 30]);
+
+        let mut long = wrte(1, 2, 0).header();
+        long.len = MAX_PAYLOAD + 1;
+        d.feed(&long.encode());
+        assert_eq!(d.decode(), Err(DecodeError::TooLong(MAX_PAYLOAD + 1)));
+    }
+
+    #[test]
+    fn decoder_gives_back_a_partial_packet_whole() {
+        let mut d = Decoder::new(MAX_PAYLOAD);
+        let bytes = encode(&[okay(1, 2), wrte(3, 4, 100)]);
+        d.feed(&bytes[..50]);
+        assert_eq!(d.decode().unwrap(), Some(okay(1, 2)));
+        assert_eq!(d.decode().unwrap(), None);
+        assert_eq!(d.take_rest(), bytes[24..50]);
+    }
+
+    #[test]
+    fn banners_list_features() {
+        assert!(has_feature(
+            b"host::features=a,delayed_ack,b\0",
+            "delayed_ack"
+        ));
+        assert!(has_feature(
+            b"device::ro.x=1;features=delayed_ack",
+            "delayed_ack"
+        ));
+        assert!(!has_feature(
+            b"device::ro.x=delayed_ack;features=a",
+            "delayed_ack"
+        ));
+        assert!(!has_feature(b"host::", "delayed_ack"));
+    }
+
+    /// The local adb's writes are acknowledged at once, up to the window, and
+    /// the far adb's OKAYs for them make room for more.
+    #[test]
+    fn proxy_acknowledges_local_writes() {
+        let mut p = acking(3000);
+        // The local adb opens stream 1; the far adb calls it 7.
+        p.recv_local(&encode(&[pkt(A_OPEN, 1, 0, b"sink:\0")]))
+            .unwrap();
+        assert_eq!(take(&mut p.to_tunnel), [pkt(A_OPEN, 1, 0, b"sink:\0")]);
+        p.recv_tunnel(&encode(&[okay(7, 1)])).unwrap();
+        assert_eq!(take(&mut p.to_local), [okay(7, 1)], "ready passes through");
+
+        for _ in 0..3 {
+            p.recv_local(&encode(&[wrte(1, 7, 1000)])).unwrap();
+            assert_eq!(take(&mut p.to_local), [okay(7, 1)]);
+        }
+        // The window is full: this one waits.
+        p.recv_local(&encode(&[wrte(1, 7, 1000)])).unwrap();
+        assert!(take(&mut p.to_local).is_empty());
+        assert_eq!(take(&mut p.to_tunnel), vec![wrte(1, 7, 1000); 4]);
+
+        // The far adb's OKAYs are kept from the local adb, and free the window.
+        p.recv_tunnel(&encode(&[okay(7, 1)])).unwrap();
+        assert_eq!(take(&mut p.to_local), [okay(7, 1)]);
+        p.recv_tunnel(&encode(&[okay(7, 1), okay(7, 1), okay(7, 1)]))
+            .unwrap();
+        assert!(take(&mut p.to_local).is_empty());
+
+        // Its CLSE closes the stream; an OKAY after that is the local adb's business.
+        p.recv_tunnel(&encode(&[pkt(A_CLSE, 7, 1, b"")])).unwrap();
+        assert_eq!(take(&mut p.to_local), [pkt(A_CLSE, 7, 1, b"")]);
+        assert!(p.streams.is_empty());
+        p.recv_tunnel(&encode(&[okay(7, 1)])).unwrap();
+        assert_eq!(take(&mut p.to_local), [okay(7, 1)]);
+    }
+
+    /// One packet bigger than the window still goes, alone.
+    #[test]
+    fn proxy_acknowledges_a_write_bigger_than_the_window() {
+        let mut p = acking(100);
+        p.recv_local(&encode(&[pkt(A_OPEN, 1, 0, b"x\0")])).unwrap();
+        p.recv_local(&encode(&[wrte(1, 7, 1000)])).unwrap();
+        assert_eq!(take(&mut p.to_local), [okay(7, 1)]);
+    }
+
+    /// Writes from the tunnel reach the local adb one at a time, with its
+    /// OKAYs going back, and the far adb's CLSE after the last of them.
+    #[test]
+    fn proxy_hands_writes_over_one_at_a_time() {
+        let mut p = acking(1 << 20);
+        // The far adb opens a stream it calls 7; the local adb calls it 1.
+        p.recv_tunnel(&encode(&[pkt(A_OPEN, 7, 0, b"sink:\0")]))
+            .unwrap();
+        assert_eq!(take(&mut p.to_local), [pkt(A_OPEN, 7, 0, b"sink:\0")]);
+        p.recv_local(&encode(&[okay(1, 7)])).unwrap();
+        assert_eq!(take(&mut p.to_tunnel), [okay(1, 7)]);
+
+        let writes = [wrte(7, 1, 10), wrte(7, 1, 20), wrte(7, 1, 30)];
+        let mut sent = encode(&writes);
+        pkt(A_CLSE, 7, 1, b"").encode(&mut sent);
+        p.recv_tunnel(&sent).unwrap();
+        assert_eq!(take(&mut p.to_local), [writes[0].clone()]);
+        assert!(!p.delivered());
+        for next in &writes[1..] {
+            p.recv_local(&encode(&[okay(1, 7)])).unwrap();
+            assert_eq!(take(&mut p.to_tunnel), [okay(1, 7)]);
+            assert_eq!(take(&mut p.to_local), std::slice::from_ref(next));
+        }
+        p.recv_local(&encode(&[okay(1, 7)])).unwrap();
+        assert_eq!(take(&mut p.to_tunnel), [okay(1, 7)]);
+        assert_eq!(take(&mut p.to_local), [pkt(A_CLSE, 7, 1, b"")]);
+        assert!(p.delivered());
+        assert!(p.streams.is_empty());
+    }
+
+    /// When the local adb closes a stream, what's queued for it is dropped,
+    /// and the far adb's OKAYs for what's in flight don't reach it.
+    #[test]
+    fn proxy_forgets_a_stream_the_local_adb_closes() {
+        let mut p = acking(1 << 20);
+        p.recv_local(&encode(&[pkt(A_OPEN, 1, 0, b"x\0")])).unwrap();
+        p.recv_tunnel(&encode(&[okay(7, 1)])).unwrap();
+        p.recv_local(&encode(&[wrte(1, 7, 10), wrte(1, 7, 10)]))
+            .unwrap();
+        p.recv_tunnel(&encode(&[wrte(7, 1, 5), wrte(7, 1, 5)]))
+            .unwrap();
+        take(&mut p.to_local);
+        take(&mut p.to_tunnel);
+
+        p.recv_local(&encode(&[pkt(A_CLSE, 1, 7, b"")])).unwrap();
+        assert_eq!(take(&mut p.to_tunnel), [pkt(A_CLSE, 1, 7, b"")]);
+        assert!(p.delivered());
+        // Written before the far adb heard: dropped, and so are its OKAYs.
+        p.recv_tunnel(&encode(&[wrte(7, 1, 5), okay(7, 1), okay(7, 1)]))
+            .unwrap();
+        assert!(take(&mut p.to_local).is_empty());
+        assert!(p.streams.is_empty());
+    }
+
+    /// With delayed_ack on both sides adb needs no help: bytes pass as they are.
+    #[test]
+    fn proxy_leaves_delayed_ack_alone() {
+        let mut p = Proxy::new(100);
+        let host = pkt(
+            A_CNXN,
+            A_VERSION,
+            MAX_PAYLOAD,
+            b"host::features=delayed_ack\0",
+        );
+        let dev = pkt(
+            A_CNXN,
+            A_VERSION,
+            MAX_PAYLOAD,
+            b"device::features=cmd,delayed_ack",
+        );
+        p.recv_local(&encode(std::slice::from_ref(&host))).unwrap();
+        p.recv_tunnel(&encode(std::slice::from_ref(&dev))).unwrap();
+        assert_eq!(p.mode, Mode::Raw);
+        let writes = encode(&[pkt(A_OPEN, 1, 0, b"x\0"), wrte(1, 7, 1000)]);
+        p.recv_local(&writes).unwrap();
+        assert!(take(&mut p.to_local).iter().all(|p| p.cmd != A_OKAY));
+        assert_eq!(
+            &p.to_tunnel.as_slice()[encode(&[host]).len()..],
+            &writes[..]
+        );
+    }
+
+    /// Something other than adb, or TLS after STLS, passes as it is.
+    #[test]
+    fn proxy_passes_on_what_it_cant_read() {
+        let mut p = Proxy::new(100);
+        p.recv_local(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        p.recv_local(&[0xff; 40]).unwrap();
+        let mut want = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n".to_vec();
+        want.extend_from_slice(&[0xff; 40]);
+        assert_eq!(p.to_tunnel.as_slice(), want);
+
+        let mut p = Proxy::new(100);
+        let mut bytes = encode(&[pkt(A_STLS, A_STLS_VERSION, 0, b"")]);
+        bytes.extend_from_slice(&[0x16, 0x03, 0x01, 0, 5, 1, 2, 3, 4, 5]);
+        p.recv_tunnel(&bytes[..30]).unwrap();
+        p.recv_tunnel(&bytes[30..]).unwrap();
+        assert_eq!(p.to_local.as_slice(), bytes);
+
+        // Once it's been adb, garbage is an error.
+        let mut p = acking(100);
+        assert!(p.recv_local(&[0xff; 24]).is_err());
     }
 
     #[test]

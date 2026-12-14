@@ -66,7 +66,8 @@ SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
 - **Two Rust files, one binary.** `main.rs` is the device side (`iroh-adb
   device`), the computer's service (`host`), and pairing (`pair`). `adb.rs`
   speaks just enough of adb's own protocols (pairing, its packets, TLS) to
-  pair with Wireless debugging and ask for `tcpip:5555`. The app
+  pair with Wireless debugging and ask for `tcpip:5555`, and to acknowledge
+  adb's writes locally (below). The app
   packs it as `lib/<abi>/libiroh_adb.so` and runs it as a child process: it
   takes commands on stdin and prints its state as a line of JSON on stdout
   each time something changes. It exits when stdin closes, so it can't
@@ -79,9 +80,20 @@ SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
   opens with one byte saying what it's for. Anyone can try to pair with a
   token; only trusted identities get to adbd. Removing a computer closes its
   connections.
-- **Tunnel tuning**: a 4 MiB stream receive window, 64 KiB copy buffers,
-  `TCP_NODELAY`, mimalloc, and closing connections only after both directions
-  finish. Peers are found through n0's DNS and, on the same network, mDNS.
+- **Local acknowledgements**: without the `delayed_ack` feature, which few
+  devices have, adb sends a packet and waits for the other end's OKAY before
+  the next, so through a relay 400ms away a stream moves 64 KiB-1 MiB per
+  400ms whatever the bandwidth. So each end of the tunnel parses adb's
+  packets: one OKAYs its adb's writes at once and sends them on, up to 8 MiB
+  per stream ahead; the other hands them to its adb one at a time, as adb
+  expects, and its adb's OKAYs go back to make room for more. This speeds up
+  every stream: installs, push, pull, logcat. Both ends need it, so it's a
+  new protocol, `iroh-adb/3`; with an older device or computer they fall back
+  to `iroh-adb/2`, which copies the bytes as they are. Anything that isn't
+  plain adb, like TLS after STLS, is passed on as it is.
+- **Tunnel tuning**: a 16 MiB stream receive window and 64 MiB send window,
+  64 KiB copy buffers, `TCP_NODELAY`, mimalloc, and closing connections only
+  after both directions finish. Peers are found through n0's DNS and, on the same network, mDNS.
   The host keeps one QUIC connection per device and opens a stream per adb
   connection. It closes the connection 30 seconds after adb last used it, so an
   unused device isn't kept awake.
@@ -93,6 +105,11 @@ SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
 `pair_then_tunnel_then_forget` runs a device and a computer over loopback:
 pairing with a bad token, an untrusted computer, single-use tokens, two adb
 sessions on one connection, half-close, and removal cutting a live connection.
+`proxies_fill_a_slow_tunnel` runs both ends' proxies, between a stand-in adb
+server and adbd that are as strict as adb about waiting for OKAYs, over a
+tunnel with a 100ms round trip, and checks 16 MiB goes each way in well under
+the 6.4s that one packet per round trip would take. The `proxy_*` tests drive
+`adb::Proxy` alone, packet by packet.
 
     cargo test -- --ignored
 

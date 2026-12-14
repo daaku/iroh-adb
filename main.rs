@@ -27,10 +27,12 @@ use std::{
     io::{self, Write as _},
     net::Ipv4Addr,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::Relaxed},
     },
+    task::Poll,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -39,12 +41,14 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     TransportAddr,
     endpoint::{
-        Builder, Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, VarInt,
-        presets,
+        Builder, ConnectOptions, Connection, ConnectionError, QuicTransportConfig, RecvStream,
+        SendStream, VarInt, presets,
     },
 };
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
+    io::{
+        AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf,
+    },
     net::{TcpListener, TcpStream},
     sync::Notify,
     time::{sleep, timeout},
@@ -54,7 +58,10 @@ use tokio::{
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-const ALPN: &[u8] = b"iroh-adb/2";
+/// adb streams go through [`adb::Proxy`] at both ends.
+const ALPN: &[u8] = b"iroh-adb/3";
+/// What versions before 0.4 speak: the same, with adb's bytes copied as they are.
+const ALPN_2: &[u8] = b"iroh-adb/2";
 const STREAM_ADB: u8 = b'A';
 const STREAM_PAIR: u8 = b'P';
 /// Pair the device with its own Wireless debugging, with the code it shows.
@@ -66,9 +73,18 @@ const CLOSE_BAD_TOKEN: u32 = 2;
 /// Pairing tokens are 16 random bytes, in hex.
 const TOKEN_LEN: usize = 32;
 const COPY_BUFFER_SIZE: usize = 64 * 1024;
-/// The 1.25 MB default limits a stream to about 70 MB/s at the 16ms RTT of a busy
-/// Wi-Fi link (measured in iroh-ssh).
-const STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
+/// A stream moves at most this much per round trip: 4 MB would limit it to
+/// about 3 MB/s through a relay where the round trip grows to 1.2s under load.
+const STREAM_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+/// How much a connection may have sent and not yet had acknowledged, over all
+/// its streams. The default is 10 MB.
+const SEND_WINDOW: u64 = 4 * STREAM_RECEIVE_WINDOW as u64;
+/// How much of an adb stream's data [`adb::Proxy`] acknowledges before the far
+/// adb has it.
+const ADB_WINDOW: usize = 8 * 1024 * 1024;
+/// [`splice`] stops reading from one side while this much waits to be written
+/// to the other.
+const HIGH_WATER: usize = 1024 * 1024;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Holepunching is retried every 5s, so this leaves room for a second attempt.
@@ -143,7 +159,9 @@ fn usage() -> ! {
 
 fn builder(secret: SecretKey) -> Builder {
     let window = VarInt::from_u32(STREAM_RECEIVE_WINDOW);
-    let transport = QuicTransportConfig::builder().stream_receive_window(window);
+    let transport = QuicTransportConfig::builder()
+        .stream_receive_window(window)
+        .send_window(SEND_WINDOW);
     // Some Android kernels accept GSO sends that the driver then drops; noq only
     // notices after losing packets, so don't try.
     #[cfg(target_os = "android")]
@@ -157,7 +175,11 @@ fn builder(secret: SecretKey) -> Builder {
 /// mDNS. Only the device accepts connections, and only it announces itself.
 /// It uses the relays `relay_file` or the environment set, else n0's.
 async fn endpoint(secret: SecretKey, accept: bool, relay_file: &Path) -> anyhow::Result<Endpoint> {
-    let alpns = if accept { vec![ALPN.to_vec()] } else { vec![] };
+    let alpns = if accept {
+        vec![ALPN.to_vec(), ALPN_2.to_vec()]
+    } else {
+        vec![]
+    };
     let mut builder = builder(secret).alpns(alpns);
     if let Some(relays) = relay_map(relay_file)? {
         let urls: Vec<String> = relays
@@ -351,6 +373,119 @@ async fn pump(tcp: TcpStream, send: SendStream, recv: RecvStream) {
     tcp.set_nodelay(true).ok();
     let (tcp_recv, tcp_send) = tcp.into_split();
     let _ = tokio::join!(copy_to_noq(tcp_recv, send), copy_from_noq(recv, tcp_send));
+}
+
+/// Connects to a device, in the newest protocol it speaks.
+async fn dial(endpoint: &Endpoint, addr: impl Into<EndpointAddr>) -> anyhow::Result<Connection> {
+    let options = ConnectOptions::new().with_additional_alpns(vec![ALPN_2.to_vec()]);
+    let connecting = endpoint.connect_with_opts(addr, ALPN, options).await?;
+    Ok(connecting.await?)
+}
+
+/// Joins adb's TCP connection and a stream: through an [`adb::Proxy`] if the
+/// connection's protocol has one at both ends, else as they are.
+async fn tunnel(conn: &Connection, tcp: TcpStream, send: SendStream, recv: RecvStream) {
+    if conn.alpn() != ALPN {
+        return pump(tcp, send, recv).await;
+    }
+    tcp.set_nodelay(true).ok();
+    let (tcp_recv, tcp_send) = tcp.into_split();
+    let res = splice(tcp_recv, tcp_send, recv, send).await;
+    if let Err(e) = res
+        && e.kind() == io::ErrorKind::InvalidData
+    {
+        eprintln!("adb connection: {e}");
+    }
+}
+
+/// Runs an [`adb::Proxy`] between a local adb and the tunnel, until both
+/// directions are done.
+async fn splice(
+    mut from_local: impl AsyncRead + Unpin,
+    mut to_local: impl AsyncWrite + Unpin,
+    mut from_tunnel: impl AsyncRead + Unpin,
+    mut to_tunnel: impl AsyncWrite + Unpin,
+) -> io::Result<()> {
+    let invalid = |e: adb::DecodeError| io::Error::new(io::ErrorKind::InvalidData, e);
+    let mut proxy = adb::Proxy::new(ADB_WINDOW);
+    let mut local_buf = vec![0; COPY_BUFFER_SIZE];
+    let mut tunnel_buf = vec![0; COPY_BUFFER_SIZE];
+    // Each side's read end reached, and write end shut down.
+    let (mut local_eof, mut tunnel_eof) = (false, false);
+    let (mut local_shut, mut tunnel_shut) = (false, false);
+    std::future::poll_fn(|cx| {
+        loop {
+            let mut progress = false;
+            let p = &mut proxy;
+            if !p.to_local.is_empty()
+                && let Poll::Ready(n) =
+                    Pin::new(&mut to_local).poll_write(cx, p.to_local.as_slice())?
+            {
+                p.to_local.consume(n);
+                progress = true;
+            }
+            if !p.to_tunnel.is_empty()
+                && let Poll::Ready(n) =
+                    Pin::new(&mut to_tunnel).poll_write(cx, p.to_tunnel.as_slice())?
+            {
+                p.to_tunnel.consume(n);
+                progress = true;
+            }
+            if local_eof
+                && !tunnel_shut
+                && p.to_tunnel.is_empty()
+                && Pin::new(&mut to_tunnel).poll_shutdown(cx)?.is_ready()
+            {
+                tunnel_shut = true;
+                progress = true;
+            }
+            // Writes queued for the local adb go as it acknowledges the one
+            // it has, unless it's gone.
+            if tunnel_eof
+                && !local_shut
+                && p.to_local.is_empty()
+                && (p.delivered() || local_eof)
+                && Pin::new(&mut to_local).poll_shutdown(cx)?.is_ready()
+            {
+                local_shut = true;
+                progress = true;
+            }
+            if local_shut && tunnel_shut {
+                return Poll::Ready(Ok(()));
+            }
+            // Read only as fast as it can be written.
+            if !local_eof && p.to_tunnel.len() < HIGH_WATER {
+                let mut buf = ReadBuf::new(&mut local_buf);
+                if Pin::new(&mut from_local)
+                    .poll_read(cx, &mut buf)?
+                    .is_ready()
+                {
+                    match buf.filled() {
+                        [] => local_eof = true,
+                        bytes => p.recv_local(bytes).map_err(invalid)?,
+                    }
+                    progress = true;
+                }
+            }
+            if !tunnel_eof && p.to_local.len() < HIGH_WATER {
+                let mut buf = ReadBuf::new(&mut tunnel_buf);
+                if Pin::new(&mut from_tunnel)
+                    .poll_read(cx, &mut buf)?
+                    .is_ready()
+                {
+                    match buf.filled() {
+                        [] => tunnel_eof = true,
+                        bytes => p.recv_tunnel(bytes).map_err(invalid)?,
+                    }
+                    progress = true;
+                }
+            }
+            if !progress {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await
 }
 
 /// Resolves on Ctrl-C, or on SIGTERM, which service managers send to stop.
@@ -621,7 +756,7 @@ impl Device {
                     eprintln!("pairing with {peer}: {e:#}");
                 }
             }
-            STREAM_ADB if self.is_trusted(peer) => self.adb(peer, send, recv).await,
+            STREAM_ADB if self.is_trusted(peer) => self.adb(&conn, send, recv).await,
             STREAM_WIRELESS if self.is_trusted(peer) => {
                 if let Err(e) = self.wireless_pair(send, recv).await {
                     eprintln!("Wireless debugging pairing for {peer}: {e:#}");
@@ -754,7 +889,8 @@ impl Device {
         });
     }
 
-    async fn adb(self: &Arc<Self>, peer: EndpointId, mut send: SendStream, recv: RecvStream) {
+    async fn adb(self: &Arc<Self>, conn: &Connection, mut send: SendStream, recv: RecvStream) {
+        let peer = conn.remote_id();
         let tcp = match self.connect_adb().await {
             Ok(tcp) => tcp,
             Err(e) => {
@@ -766,7 +902,7 @@ impl Device {
             }
         };
         self.count(peer, 1);
-        pump(tcp, send, recv).await;
+        tunnel(conn, tcp, send, recv).await;
         self.count(peer, -1);
     }
 
@@ -1009,7 +1145,7 @@ async fn pair(
     token: &str,
     name: &str,
 ) -> anyhow::Result<String> {
-    let conn = timeout(DIAL_TIMEOUT, endpoint.connect(addr, ALPN))
+    let conn = timeout(DIAL_TIMEOUT, dial(endpoint, addr))
         .await
         .context("timed out reaching the device")??;
     let reply = async {
@@ -1111,7 +1247,7 @@ async fn wireless_command(device: &str, code: &str) -> anyhow::Result<()> {
     };
     let endpoint = endpoint(load_key(&dir)?, false, &dir.join(RELAY_FILE)).await?;
     let res = async {
-        let conn = timeout(DIAL_TIMEOUT, endpoint.connect(paired.id, ALPN))
+        let conn = timeout(DIAL_TIMEOUT, dial(&endpoint, paired.id))
             .await
             .context("timed out reaching the device")??;
         let (mut send, mut recv) = conn.open_bi().await?;
@@ -1195,6 +1331,8 @@ struct Remote {
     reachable: AtomicBool,
     /// An `adb connect` to it is under way.
     connecting: AtomicBool,
+    /// It was found to speak only [`ALPN_2`], and that was said.
+    old_app: AtomicBool,
     /// What adb calls it; see [`serial`].
     serial: String,
 }
@@ -1211,6 +1349,7 @@ impl Remote {
             untrusted: AtomicBool::new(false),
             reachable: AtomicBool::new(true),
             connecting: AtomicBool::new(false),
+            old_app: AtomicBool::new(false),
             serial,
         }
     }
@@ -1228,10 +1367,16 @@ impl Remote {
         let conn = match guard.as_ref().filter(|c| c.close_reason().is_none()) {
             Some(conn) => conn.clone(),
             None => {
-                let conn = timeout(DIAL_TIMEOUT, endpoint.connect(self.addr.clone(), ALPN))
+                let conn = timeout(DIAL_TIMEOUT, dial(endpoint, self.addr.clone()))
                     .await
                     .context("timed out")??;
                 tokio::spawn(warn_if_not_direct(conn.clone(), self.paired.name.clone()));
+                if conn.alpn() != ALPN && !self.old_app.swap(true, Relaxed) {
+                    eprintln!(
+                        "{}: its app is older than 0.4; update it for faster installs, push and pull",
+                        self.paired.name
+                    );
+                }
                 *guard = Some(conn.clone());
                 conn
             }
@@ -1255,7 +1400,7 @@ impl Remote {
         };
         self.reachable.store(true, Relaxed);
         self.sessions.fetch_add(1, Relaxed);
-        pump(tcp, send, recv).await;
+        tunnel(&conn, tcp, send, recv).await;
         *self.last_session.lock().unwrap() = Instant::now();
         self.sessions.fetch_sub(1, Relaxed);
         if closed_with(&conn, CLOSE_UNTRUSTED) && !self.untrusted.swap(true, Relaxed) {
@@ -1538,7 +1683,11 @@ mod tests {
 
     /// Endpoints that only talk over loopback, finding each other in `lookup`.
     async fn local_endpoint(lookup: &MemoryLookup, accept: bool) -> Endpoint {
-        let alpns = if accept { vec![ALPN.to_vec()] } else { vec![] };
+        let alpns = if accept {
+            vec![ALPN.to_vec(), ALPN_2.to_vec()]
+        } else {
+            vec![]
+        };
         let ep = Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
             .address_lookup(lookup.clone())
@@ -1658,6 +1807,234 @@ mod tests {
         assert!(recv.read_to_end(10).await.is_err());
         conn.closed().await;
         assert!(closed_with(&conn, CLOSE_UNTRUSTED));
+    }
+
+    /// Two in-memory pipes, one each way, that deliver what's written
+    /// `delay` later, at any rate: a tunnel with a round trip of twice that.
+    fn slow_tunnel(
+        delay: Duration,
+    ) -> (
+        (impl AsyncRead, impl AsyncWrite),
+        (impl AsyncRead, impl AsyncWrite),
+    ) {
+        fn pipe(delay: Duration) -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+            let (into, mut inner_r) = tokio::io::duplex(1 << 20);
+            let (mut inner_w, out) = tokio::io::duplex(1 << 20);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let mut buf = vec![0; 64 * 1024];
+                while let Ok(n @ 1..) = inner_r.read(&mut buf).await {
+                    let _ = tx.send((tokio::time::Instant::now() + delay, buf[..n].to_vec()));
+                }
+            });
+            tokio::spawn(async move {
+                while let Some((at, bytes)) = rx.recv().await {
+                    tokio::time::sleep_until(at).await;
+                    if inner_w.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                }
+                inner_w.shutdown().await.ok();
+            });
+            (into, out)
+        }
+        let (a_to_b, b_from_a) = pipe(delay);
+        let (b_to_a, a_from_b) = pipe(delay);
+        ((a_from_b, a_to_b), (b_from_a, b_to_a))
+    }
+
+    /// One end of an adb connection, as strict as adb without delayed_ack:
+    /// it panics if a stream's next write arrives before it acknowledged the last.
+    struct FakeAdb {
+        packets: tokio::sync::mpsc::UnboundedReceiver<(Instant, adb::Packet)>,
+        w: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        /// When it last acknowledged a write, per stream.
+        acked: HashMap<u32, Instant>,
+    }
+
+    impl FakeAdb {
+        fn new(io: tokio::io::DuplexStream) -> Self {
+            let (mut r, w) = tokio::io::split(io);
+            let (tx, packets) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Ok(p) = adb::read_packet(&mut r).await {
+                    let _ = tx.send((Instant::now(), p));
+                }
+            });
+            FakeAdb {
+                packets,
+                w,
+                acked: HashMap::new(),
+            }
+        }
+
+        async fn send(&mut self, cmd: u32, arg0: u32, arg1: u32, data: &[u8]) {
+            adb::write_packet(&mut self.w, cmd, arg0, arg1, data)
+                .await
+                .unwrap();
+        }
+
+        async fn recv(&mut self) -> adb::Packet {
+            let (at, p) = self.packets.recv().await.expect("a packet");
+            if p.cmd == adb::A_WRTE
+                && let Some(acked) = self.acked.get(&p.arg1)
+            {
+                assert!(at >= *acked, "a write before the last was acknowledged");
+            }
+            p
+        }
+
+        async fn ack(&mut self, w: &adb::Packet) {
+            // Slow enough that an early write would arrive first.
+            sleep(Duration::from_millis(1)).await;
+            self.acked.insert(w.arg1, Instant::now());
+            self.send(adb::A_OKAY, w.arg1, w.arg0, &[]).await;
+        }
+
+        /// Sends `total` bytes on a stream, a write at a time.
+        async fn write_all(&mut self, local: u32, remote: u32, total: usize) {
+            for i in 0..total / CHUNK {
+                self.send(adb::A_WRTE, local, remote, &vec![i as u8; CHUNK])
+                    .await;
+                let ok = self.recv().await;
+                assert_eq!((ok.cmd, ok.arg1), (adb::A_OKAY, local));
+            }
+        }
+
+        /// Takes writes on a stream until its CLSE, or `limit` bytes,
+        /// returning their bytes.
+        async fn read_all(&mut self, limit: usize) -> Vec<u8> {
+            let mut got = vec![];
+            while got.len() < limit {
+                let p = self.recv().await;
+                match p.cmd {
+                    adb::A_WRTE => {
+                        got.extend_from_slice(&p.data);
+                        self.ack(&p).await;
+                    }
+                    adb::A_CLSE => break,
+                    other => panic!("unexpected {other:08x}"),
+                }
+            }
+            got
+        }
+    }
+
+    const CHUNK: usize = 256 * 1024;
+
+    /// Whether `data` is what [`FakeAdb::write_all`] sends.
+    fn as_written(data: &[u8]) -> bool {
+        data.chunks(CHUNK)
+            .enumerate()
+            .all(|(i, c)| c.iter().all(|b| *b == i as u8))
+    }
+
+    /// adbd's side: "sink:N" takes N bytes, says how many and whether they
+    /// were right, and closes the stream; "source:N" writes N bytes and closes it.
+    async fn fake_adbd(io: tokio::io::DuplexStream) {
+        let mut adb = FakeAdb::new(io);
+        let cnxn = adb.recv().await;
+        assert_eq!(cnxn.cmd, adb::A_CNXN);
+        let banner = b"device::features=shell_v2";
+        adb.send(adb::A_CNXN, cnxn.arg0, cnxn.arg1, banner).await;
+        let mut next_id = 100;
+        loop {
+            let open = adb.recv().await;
+            assert_eq!(open.cmd, adb::A_OPEN);
+            next_id += 1;
+            adb.send(adb::A_OKAY, next_id, open.arg0, &[]).await;
+            let service = String::from_utf8_lossy(&open.data).into_owned();
+            let service = service.trim_end_matches('\0');
+            if let Some(n) = service.strip_prefix("source:") {
+                adb.write_all(next_id, open.arg0, n.parse().unwrap()).await;
+            } else if let Some(n) = service.strip_prefix("sink:") {
+                let got = adb.read_all(n.parse().unwrap()).await;
+                let reply = format!("{} {}", got.len(), as_written(&got));
+                adb.send(adb::A_WRTE, next_id, open.arg0, reply.as_bytes())
+                    .await;
+                assert_eq!(adb.recv().await.cmd, adb::A_OKAY);
+            }
+            adb.send(adb::A_CLSE, next_id, open.arg0, &[]).await;
+            assert_eq!(adb.recv().await.cmd, adb::A_CLSE);
+        }
+    }
+
+    /// Through a tunnel with a 100ms round trip, one adb stream moves 16 MB
+    /// each way in well under the 6.4s that 64 round trips of 256 KB take.
+    #[tokio::test]
+    async fn proxies_fill_a_slow_tunnel() {
+        timeout(Duration::from_secs(30), fill_a_slow_tunnel())
+            .await
+            .expect("finished");
+    }
+
+    async fn fill_a_slow_tunnel() {
+        let ((host_r, host_w), (dev_r, dev_w)) = slow_tunnel(Duration::from_millis(50));
+        let (server, host_end) = tokio::io::duplex(1 << 20);
+        let (adbd, dev_end) = tokio::io::duplex(1 << 20);
+        let (hr, hw) = tokio::io::split(host_end);
+        let (dr, dw) = tokio::io::split(dev_end);
+        tokio::spawn(splice(hr, hw, host_r, host_w));
+        tokio::spawn(splice(dr, dw, dev_r, dev_w));
+        tokio::spawn(fake_adbd(adbd));
+
+        let mut adb = FakeAdb::new(server);
+        adb.send(
+            adb::A_CNXN,
+            0x0100_0001,
+            1 << 20,
+            b"host::features=shell_v2\0",
+        )
+        .await;
+        assert_eq!(adb.recv().await.cmd, adb::A_CNXN);
+        const TOTAL: usize = 16 << 20;
+
+        // Push: the adb server writes.
+        let start = Instant::now();
+        let sink = format!("sink:{TOTAL}\0");
+        adb.send(adb::A_OPEN, 1, 0, sink.as_bytes()).await;
+        let ready = adb.recv().await;
+        assert_eq!((ready.cmd, ready.arg1), (adb::A_OKAY, 1));
+        adb.write_all(1, ready.arg0, TOTAL).await;
+        let reply = adb.read_all(usize::MAX).await;
+        assert_eq!(reply, format!("{TOTAL} true").as_bytes(), "adbd got it all");
+        adb.send(adb::A_CLSE, 1, ready.arg0, &[]).await;
+        let push = start.elapsed();
+
+        // Pull: adbd writes.
+        let start = Instant::now();
+        adb.send(adb::A_OPEN, 2, 0, format!("source:{TOTAL}\0").as_bytes())
+            .await;
+        let ready = adb.recv().await;
+        assert_eq!(ready.cmd, adb::A_OKAY);
+        let got = adb.read_all(usize::MAX).await;
+        adb.send(adb::A_CLSE, 2, ready.arg0, &[]).await;
+        let pull = start.elapsed();
+        assert_eq!(got.len(), TOTAL);
+        assert!(as_written(&got));
+
+        eprintln!("16 MB at a 100ms round trip: push {push:?}, pull {pull:?}");
+        assert!(push < Duration::from_secs(2), "push took {push:?}");
+        assert!(pull < Duration::from_secs(2), "pull took {pull:?}");
+    }
+
+    /// A new computer speaks the old protocol to a device that only has it.
+    #[tokio::test]
+    async fn dials_old_devices_in_their_protocol() {
+        let lookup = MemoryLookup::new();
+        let new = local_endpoint(&lookup, true).await;
+        let old = local_endpoint(&lookup, false).await;
+        old.set_alpns(vec![ALPN_2.to_vec()]);
+        let host = local_endpoint(&lookup, false).await;
+        for (device, alpn) in [(&new, ALPN), (&old, ALPN_2)] {
+            let accept = async {
+                let conn = device.accept().await.unwrap().await.unwrap();
+                conn.alpn().to_vec()
+            };
+            let (conn, accepted) = tokio::join!(dial(&host, device.id()), accept);
+            assert_eq!(conn.unwrap().alpn(), alpn);
+            assert_eq!(accepted, alpn);
+        }
     }
 
     #[test]
