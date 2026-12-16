@@ -18,6 +18,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
+import androidx.core.app.ServiceCompat
 import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
@@ -106,11 +107,12 @@ class TunnelService : Service() {
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "Tunnel", NotificationManager.IMPORTANCE_LOW)
         )
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(1, notification("Starting"), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(1, notification("Starting"))
-        }
+        ServiceCompat.startForeground(
+            this,
+            1,
+            notification("Starting"),
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+        )
         // iroh can't watch the network from a child process, so tell it.
         net = object : ConnectivityManager.NetworkCallback() {
             private fun changed() {
