@@ -47,7 +47,7 @@ use ring::{
     rand::{SecureRandom as _, SystemRandom},
 };
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey,
     pkcs8::{DecodePrivateKey as _, EncodePrivateKey as _},
     traits::PublicKeyParts as _,
 };
@@ -909,14 +909,14 @@ async fn start_tls(mut tcp: TcpStream) -> Option<TcpStream> {
 // ---------------------------------------------------------------------------
 // Keys
 
-struct Key(RsaPrivateKey);
+struct Key(PrivateKey);
 
 impl Key {
     fn load(dir: &Path) -> anyhow::Result<Option<Key>> {
         let path = dir.join(KEY_FILE);
         match fs::read(&path) {
             Ok(der) => Ok(Some(Key(
-                RsaPrivateKey::from_pkcs8_der(&der).context("bad adbkey")?
+                PrivateKey::from_pkcs8_der(&der).context("bad adbkey")?
             ))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
@@ -924,7 +924,7 @@ impl Key {
     }
 
     fn generate() -> anyhow::Result<Key> {
-        Ok(Key(RsaPrivateKey::new(&mut rand_core::OsRng, 2048)?))
+        Ok(Key(PrivateKey::new(&mut getrandom::SysRng, 2048)?))
     }
 
     fn save(&self, dir: &Path) -> anyhow::Result<()> {
@@ -943,8 +943,8 @@ impl Key {
     fn adb_public_key(&self) -> String {
         let n = self.0.n();
         let words = 2048 / 32;
-        let le = |v: &rsa::BigUint| {
-            let mut b = v.to_bytes_le();
+        let le = |v: &rsa::BoxedUint| {
+            let mut b = v.to_le_bytes().to_vec();
             b.resize(words * 4, 0);
             b
         };
@@ -954,7 +954,7 @@ impl Key {
         for _ in 0..5 {
             inv = inv.wrapping_mul(2u32.wrapping_sub(n0.wrapping_mul(inv)));
         }
-        let rr = (rsa::BigUint::from(1u32) << 4096) % n;
+        let rr = (rsa::BoxedUint::one_with_precision(4097) << 4096) % n;
         let e = u32::from_le_bytes(le(self.0.e())[..4].try_into().unwrap());
 
         let mut raw = Vec::with_capacity(524);
@@ -1590,7 +1590,7 @@ mod tests {
     fn public_key_matches_adbs() {
         let path = format!("{}/.android/adbkey", std::env::var("HOME").unwrap());
         let pem = fs::read_to_string(&path).unwrap();
-        let key = Key(RsaPrivateKey::from_pkcs8_pem(&pem).unwrap());
+        let key = Key(PrivateKey::from_pkcs8_pem(&pem).unwrap());
         let out = std::process::Command::new(adb())
             .args(["pubkey", &path])
             .output()

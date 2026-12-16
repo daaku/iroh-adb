@@ -15,13 +15,13 @@ iroh = "1.7"
 iroh-mdns-peer-lookup = "0.1"
 mimalloc = { version = "0.1", default-features = false }
 qrcode = { version = "0.15", default-features = false }
-rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
 rcgen = { version = "0.14", default-features = false, features = [
   "crypto",
   "ring",
 ] }
 ring = "0.17"
-rsa = "0.9"
+rsa = "0.10"
 rustls = { version = "0.23", default-features = false, features = [
   "ring",
   "std",
