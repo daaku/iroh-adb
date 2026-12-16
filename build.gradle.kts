@@ -13,6 +13,12 @@ val gitVersion = try {
 } catch (e: Exception) {
     "dev"
 }
+val gitVersionCode = try {
+    providers.exec { commandLine("git", "log", "-1", "--format=%ct") }
+        .standardOutput.asText.get().trim().toLongOrNull()?.div(60)?.toInt() ?: 1
+} catch (e: Exception) {
+    1
+}
 val rustAbis = mapOf(
     "arm64-v8a" to ("aarch64-linux-android" to "aarch64-linux-android26-clang"),
     "armeabi-v7a" to ("armv7-linux-androideabi" to "armv7a-linux-androideabi26-clang"),
@@ -37,7 +43,7 @@ android {
         applicationId = "org.daaku.irohadb"
         minSdk = 26
         targetSdk = 37
-        versionCode = (System.currentTimeMillis() / 60000L).toInt()
+        versionCode = gitVersionCode
         versionName = gitVersion
         ndk {
             abiFilters.addAll(abis)
