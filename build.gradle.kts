@@ -19,10 +19,10 @@ val rustAbis = mapOf(
     "x86_64" to ("x86_64-linux-android" to "x86_64-linux-android26-clang"),
     "x86" to ("i686-linux-android" to "i686-linux-android26-clang"),
 )
-val keystore = providers.environmentVariable("KEYSTORE").orNull?.takeIf { it.isNotBlank() }
-val keystorePass = providers.environmentVariable("KEYSTORE_PASS").orNull
-val keyAlias = providers.environmentVariable("KEY_ALIAS").orNull ?: "iroh-adb"
-if (keystore != null && keystorePass == null) {
+val releaseKeystore = providers.environmentVariable("KEYSTORE").orNull?.takeIf { it.isNotBlank() }
+val releaseKeystorePass = providers.environmentVariable("KEYSTORE_PASS").orNull
+val releaseKeyAlias = providers.environmentVariable("KEY_ALIAS").orNull ?: "iroh-adb"
+if (releaseKeystore != null && releaseKeystorePass == null) {
     error("KEYSTORE_PASS is required when KEYSTORE is set")
 }
 
@@ -45,12 +45,13 @@ android {
     }
 
     signingConfigs {
-        if (keystore != null) {
+        if (releaseKeystore != null) {
             create("release") {
-                storeFile = file(keystore)
-                storePassword = keystorePass
-                this.keyAlias = keyAlias
-                keyPassword = keystorePass
+                storeFile = file(releaseKeystore)
+                storePassword = releaseKeystorePass
+                storeType = "pkcs12"
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeystorePass
             }
         }
     }
@@ -59,7 +60,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = if (keystore != null) {
+            signingConfig = if (releaseKeystore != null) {
                 signingConfigs.getByName("release")
             } else {
                 signingConfigs.getByName("debug")
