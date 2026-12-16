@@ -8,10 +8,12 @@ Repo overview for coding agents:
 - `adb.rs` implements just enough of adb's protocols: pairing (TLS + SPAKE2),
   adb packets, local acknowledgements (`Proxy`), and enabling `tcpip` via
   Wireless debugging.
-- `src/org/daaku/irohadb/` is the Android app: `TunnelService` runs the Rust
-  binary as a child process, `MainActivity` renders its JSON state.
-- `AndroidManifest.xml`, `res/`, `build.sh` build the APK with bare SDK tools
-  (no Gradle). `arch/PKGBUILD` packages the host binary.
+- `src/main/kotlin/org/daaku/irohadb/` is the Android app: `TunnelService`
+  runs the Rust binary as a child process, `MainActivity` renders its JSON
+  state with Compose.
+- `src/main/AndroidManifest.xml`, `src/main/res/`, and Gradle build the APK;
+  `build.gradle.kts` also runs Cargo for the native library. `arch/PKGBUILD`
+  packages the host binary.
 - `.github/workflows/build.yml` builds host release binaries for Linux
   musl (x86_64/aarch64), macOS, Windows, and builds/releases the APK on tags.
 - `iroh-adb.service` is the user systemd unit; it expects
@@ -24,23 +26,25 @@ Useful commands:
     cargo test -- --ignored   # needs adb; see Test below
     RUSTUP_TOOLCHAIN=1.100.1 cargo build --release  # host binary on this machine
 
-Keep the build/dependency footprint small: the only dependencies are in
-`Cargo.toml`; Android uses no AndroidX/libraries. The app talks to the Rust
-child over stdin commands and one-line JSON stdout states; see `device()` in
-`main.rs`.
+Keep the dependency footprint small: Rust dependencies are in `Cargo.toml`;
+Android uses only AndroidX/Compose packages needed by the single screen. The
+app talks to the Rust child over stdin commands and one-line JSON stdout
+states; see `device()` in `main.rs`.
 
 ## Build
 
 Requirements: Rust with the Android targets (`rustup target add
 aarch64-linux-android armv7-linux-androideabi`), a JDK (17+), and an Android
-SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
-`build.sh` looks in `~/Android/Sdk` and `~/Android/jdk` unless
-`ANDROID_HOME` / `JAVA_HOME` say otherwise.
+SDK with `build-tools`, a platform, and the NDK version in
+`build.gradle.kts`. Point Gradle at the SDK with `ANDROID_HOME` or
+`local.properties` (`sdk.dir=...`); AGP downloads missing SDK components when
+the SDK licenses are accepted. Run Gradle with a JVM via `JAVA_HOME`/`PATH`
+(or `org.gradle.java.home` in `~/.gradle/gradle.properties`).
 
-    ./build.sh                  # build/iroh-adb.apk, arm64-v8a and armeabi-v7a
-    ABIS=x86_64 ./build.sh      # build/iroh-adb-x86_64.apk, for the emulator
-    ./build.sh install          # build for the connected device's ABI, install, open
-    cd arch && makepkg -si      # the computer's side as an Arch package, built here
+    ./gradlew assembleRelease             # build/outputs/apk/release/iroh-adb-release.apk
+    ./gradlew assembleRelease -Pabis=x86_64
+    ./gradlew installRelease              # install on the connected device
+    cd arch && makepkg -si                # the computer's side as an Arch package, built here
 
 ## How it works
 
@@ -55,9 +59,9 @@ SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
   each time something changes. It exits when stdin closes, so it can't
   outlive the app. It computes the QR code too, so the app needs no QR
   library.
-- **The app** is two Java files: `TunnelService` runs the process and tells it
-  when the network changes, and `MainActivity` draws the state, for remotes
-  and touch alike.
+- **The app** is two Kotlin files: `TunnelService` runs the process and tells
+  it when the network changes, and `MainActivity` draws the state with
+  Compose, for remotes and touch alike.
 - **Trust** is by iroh identity, the computer's public key. A connection
   opens with one byte saying what it's for. Anyone can try to pair with a
   token; only trusted identities get to adbd. Removing a computer closes its
@@ -119,8 +123,11 @@ SPAKE2, playing the device's side. adb is `$ADB`, else the SDK's.
   `~/.config/systemd/user/iroh-adb.service.d/20-dev-build.conf`, falling back
   to `/usr/bin/iroh-adb`. `/etc/systemd/user/iroh-adb.service.d/10-relay.conf`
   provides the private relay from `/etc/conf.d/iroh-relay`.
-- Host cargo commands use `RUSTUP_TOOLCHAIN=1.100.1`; `./build.sh` uses the
-  default `stable` toolchain (the one with the Android targets).
+- Host cargo commands use `RUSTUP_TOOLCHAIN=1.100.1`; Gradle/Cargo Android
+  builds use the default `stable` toolchain (the one with the Android targets).
+- This machine has the SDK in `~/Android/Sdk` (local, gitignored
+  `local.properties`) and a JDK in `~/Android/jdk` (set `JAVA_HOME` or
+  `org.gradle.java.home` when invoking Gradle).
 - Paired devices:
   - `krikit.localhost:5600`
   - `delorean.localhost:5601`
@@ -134,11 +141,11 @@ SPAKE2, playing the device's side. adb is `$ADB`, else the SDK's.
 
 ## Deploying the APK
 
-- Build with `./build.sh`; the default output is `build/iroh-adb.apk`.
-  `ABIS=... ./build.sh` and `./build.sh install` write
-  `build/iroh-adb-<abis>.apk` instead.
-- Install to a device with
-  `adb -s <serial> install -r build/iroh-adb.apk`.
+- Build with `./gradlew assembleRelease`; the APK is at
+  `build/outputs/apk/release/iroh-adb-release.apk`. Use `-Pabis=x86_64` for
+  an emulator build.
+- Install to a device with `adb -s <serial> install -r
+  build/outputs/apk/release/iroh-adb-release.apk` or `./gradlew installRelease`.
 - Installing restarts the app and its tunnel. `adb install` therefore reports
   `failed to install` after ~40s even though the install succeeded. Verify with
   `adb -s <serial> shell dumpsys package org.daaku.irohadb | grep versionName=`
@@ -152,9 +159,9 @@ SPAKE2, playing the device's side. adb is `$ADB`, else the SDK's.
 2. Restart the user service and check the log:
    `systemctl --user daemon-reload && systemctl --user restart iroh-adb`, then
    `journalctl --user -u iroh-adb` should show devices connecting.
-3. After a version bump, commit, or tag, run a plain `./build.sh` so
-   `build/iroh-adb.apk` matches the working tree. Check the `built … (vX.Y.Z…)`
-   line; never claim completion with an APK from an older tree.
+3. After a version bump, commit, or tag, run `./gradlew assembleRelease` so
+   the APK matches the working tree; never claim completion with an APK from
+   an older tree.
 
 ## Releases
 
@@ -162,7 +169,7 @@ SPAKE2, playing the device's side. adb is `$ADB`, else the SDK's.
   `Cargo.lock` (current pattern: v0.5.2 -> v0.5.3).
 - Commit, then create a lightweight tag like `v0.5.3` (existing tags are
   lightweight).
-- Rebuild/restart the host service and run `./build.sh` as above so the APK
-  reports the tag version.
+- Rebuild/restart the host service and run `./gradlew assembleRelease` so the
+  APK reports the tag version.
 - The packaged `/usr/bin/iroh-adb` comes from `arch/PKGBUILD`
   (`cd arch && makepkg`), not CI; installing it needs sudo.

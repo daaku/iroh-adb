@@ -1,4 +1,3 @@
-import java.io.File
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -7,31 +6,23 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose") version "2.2.21"
 }
 
-val abis = (project.findProperty("abis") as String?)
-    ?.split(" ")?.filter { it.isNotBlank() }
-    ?: listOf("arm64-v8a", "armeabi-v7a")
+val abis = (providers.gradleProperty("abis").orNull ?: "arm64-v8a armeabi-v7a")
+    .split(" ").filter { it.isNotBlank() }
 val gitVersion = try {
     providers.exec { commandLine("git", "describe", "--tags", "--always", "--dirty") }
         .standardOutput.asText.get().trim().ifEmpty { "dev" }
 } catch (e: Exception) {
     "dev"
 }
-val sdkDir = System.getenv("ANDROID_HOME")?.let(::File)
-    ?: File(System.getenv("HOME") ?: System.getProperty("user.home"), "Android/Sdk")
-val ndkDir = System.getenv("ANDROID_NDK_HOME")?.let(::File)
-    ?: File(sdkDir, "ndk").listFiles()?.maxByOrNull { it.name }!!
-val llvmDir = File(ndkDir, "toolchains/llvm/prebuilt").listFiles()!!.first().resolve("bin")
-val adb = System.getenv("ADB") ?: File(sdkDir, "platform-tools/adb").path
-
 val rustAbis = mapOf(
     "arm64-v8a" to ("aarch64-linux-android" to "aarch64-linux-android26-clang"),
     "armeabi-v7a" to ("armv7-linux-androideabi" to "armv7a-linux-androideabi26-clang"),
     "x86_64" to ("x86_64-linux-android" to "x86_64-linux-android26-clang"),
     "x86" to ("i686-linux-android" to "i686-linux-android26-clang"),
 )
-val keystore = System.getenv("KEYSTORE")?.takeIf { it.isNotBlank() }
-val keystorePass = System.getenv("KEYSTORE_PASS")
-val keyAlias = System.getenv("KEY_ALIAS") ?: "iroh-adb"
+val keystore = providers.environmentVariable("KEYSTORE").orNull?.takeIf { it.isNotBlank() }
+val keystorePass = providers.environmentVariable("KEYSTORE_PASS").orNull
+val keyAlias = providers.environmentVariable("KEY_ALIAS").orNull ?: "iroh-adb"
 if (keystore != null && keystorePass == null) {
     error("KEYSTORE_PASS is required when KEYSTORE is set")
 }
@@ -40,6 +31,7 @@ android {
     namespace = "org.daaku.irohadb"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
+    ndkVersion = "30.0.16248370"
 
     defaultConfig {
         applicationId = "org.daaku.irohadb"
@@ -113,6 +105,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
 }
 
+val ndkDirectory = androidComponents.sdkComponents.ndkDirectory
 val cargoTasks = abis.map { abi ->
     val (target, cc) = rustAbis[abi] ?: error("unknown ABI $abi")
     val upper = target.uppercase().replace('-', '_')
@@ -123,10 +116,14 @@ val cargoTasks = abis.map { abi ->
         workingDir = projectDir
         inputs.files("main.rs", "adb.rs", "Cargo.toml", "Cargo.lock")
         outputs.file(outFile)
-        environment("CC_$target", "$llvmDir/$cc")
-        environment("AR_$target", "$llvmDir/llvm-ar")
-        environment("CARGO_TARGET_${upper}_LINKER", "$llvmDir/$cc")
         commandLine("cargo", "build", "--release", "--quiet", "--target", target)
+        doFirst {
+            val llvm = ndkDirectory.get().asFile.resolve("toolchains/llvm/prebuilt")
+                .listFiles()!!.first().resolve("bin")
+            environment("CC_$target", llvm.resolve(cc).absolutePath)
+            environment("AR_$target", llvm.resolve("llvm-ar").absolutePath)
+            environment("CARGO_TARGET_${upper}_LINKER", llvm.resolve(cc).absolutePath)
+        }
         doLast {
             outDir.mkdirs()
             copy {
@@ -140,34 +137,4 @@ val cargoTasks = abis.map { abi ->
 
 tasks.named("preBuild") {
     dependsOn(cargoTasks)
-}
-
-val apkName = if (abis == listOf("arm64-v8a", "armeabi-v7a")) {
-    "iroh-adb.apk"
-} else {
-    "iroh-adb-${abis.joinToString("+")}.apk"
-}
-val releaseApk = layout.buildDirectory.file("outputs/apk/release/iroh-adb-release.apk")
-val builtApk = layout.projectDirectory.file("build/$apkName")
-tasks.register("buildApk") {
-    group = "build"
-    description = "Builds build/$apkName"
-    dependsOn("assembleRelease")
-    inputs.file(releaseApk)
-    outputs.file(builtApk)
-    doLast {
-        builtApk.asFile.parentFile.mkdirs()
-        releaseApk.get().asFile.copyTo(builtApk.asFile, overwrite = true)
-        println("built build/$apkName ($gitVersion, ${abis.joinToString(" ")})")
-    }
-}
-
-val openApp = tasks.register<Exec>("openApp") {
-    group = "install"
-    dependsOn("installRelease")
-    commandLine(adb, "shell", "am", "start", "-n", "org.daaku.irohadb/.MainActivity")
-}
-tasks.register("installAndOpen") {
-    group = "install"
-    dependsOn(openApp)
 }

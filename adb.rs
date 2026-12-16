@@ -1269,7 +1269,7 @@ fn point_n() -> EdwardsPoint {
 mod tests {
     use super::*;
 
-    /// $ADB, else the SDK's, as build.sh finds it.
+    /// $ADB, else the SDK's.
     fn adb() -> String {
         std::env::var("ADB").unwrap_or_else(|_| {
             let home = std::env::var("HOME").unwrap();
