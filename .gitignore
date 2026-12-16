@@ -1,6 +1,6 @@
-/target/
-/build/
-/arch/src/
-/arch/pkg/
 /.gradle/
+/arch/pkg/
+/arch/src/
+/build/
 /local.properties
+/target/
