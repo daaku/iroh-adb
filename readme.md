@@ -3,8 +3,9 @@
 adb to your Android TVs and phones from anywhere, pair once, connect forever.
 Powered by [iroh](https://iroh.computer).
 
-**IF YOU DO NOT KNOW WHAT ADB IS, LEAVE NOW.**
-**These instructions will give full access to your device.**
+# IF YOU DO NOT KNOW WHAT ADB IS, LEAVE NOW.**
+
+# These instructions will give full access to your device.**
 
 ## Setup
 
