@@ -45,7 +45,8 @@ SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
 ## How it works
 
 - **Two Rust files, one binary.** `main.rs` is the device side (`iroh-adb
-  device`), the computer's service (`host`), and pairing (`pair`). `adb.rs`
+  device`), the computer's service (`host`), pairing (`pair`), and generating
+  pairing codes from a connected device (`gen-pair`). `adb.rs`
   speaks just enough of adb's own protocols (pairing, its packets, TLS) to
   pair with Wireless debugging and ask for `tcpip:5555`, and to acknowledge
   adb's writes locally (below). The app
@@ -70,7 +71,8 @@ SDK with `build-tools`, `platform-tools`, a `platforms` jar, and the NDK.
   connections are from: "Connected · 2 from v0.4.1, 1 from v0.4.0 · 3 adb sessions".
 - **Config migrations**: `~/.config/iroh-adb/version` says which release's
   format the files there are in; without it, they're v0.3.0's. On start, the
-  host, `pair` and `wireless` run each migration from a later release in turn,
+  host, `pair`, `gen-pair` and `wireless` run each migration from a later
+  release in turn,
   rewriting the `devices` file, then write the current version. A config from a
   newer iroh-adb than the one running is an error, not a guess.
 - **Local acknowledgements**: without the `delayed_ack` feature, which few
