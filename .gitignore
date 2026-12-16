@@ -2,3 +2,5 @@
 /build/
 /arch/src/
 /arch/pkg/
+/.gradle/
+/local.properties
