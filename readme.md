@@ -25,6 +25,17 @@ You need an existing adb connection to start.
 
 After that, it works as long as both ends can reach the internet.
 
+## New Pairing Code from an Old Device
+
+To pair another computer with a device you're already connected to, ask the
+device for a fresh code from the old computer:
+
+    iroh-adb gen-pair DEVICE
+
+DEVICE is the device's name, port, or id. The device shows the code too, and
+the command prints the `iroh-adb pair ...` command for the new computer to
+run. It replaces any unused code.
+
 ## Private Relay
 
 If your connection feels slow, check if it's being relayed. If it is, [your

@@ -8,6 +8,8 @@
 //! - `pair` runs once on a computer, with the text of the QR code the app
 //!   shows. The code holds a one-time token; using it makes the device trust
 //!   this computer's iroh identity for good.
+//! - `gen-pair` asks an already paired device for a fresh token, so another
+//!   computer can pair without reaching the device.
 //! - `host` is the computer's service. It gives every paired device a local
 //!   port and keeps `adb connect`ed to it, so `adb devices` lists them all.
 //!
@@ -74,6 +76,9 @@ const STREAM_PAIR: u8 = b'P';
 const STREAM_HELLO: u8 = b'H';
 /// More than a welcome header needs.
 const MAX_WELCOME: usize = 64 * 1024;
+/// Ask a trusted computer's device to make a new pairing token, for another
+/// computer to pair with. Reply: [`TOKEN_LEN`] bytes, the token.
+const STREAM_GEN_PAIR: u8 = b'G';
 /// Pair the device with its own Wireless debugging, with the code it shows.
 const STREAM_WIRELESS: u8 = b'W';
 /// The device closes a connection with this when it doesn't trust the peer.
@@ -113,6 +118,8 @@ const RELAY_FILE: &str = "relay.env";
 const USAGE: &str = "usage:
   iroh-adb host                     keep adb connected to every paired device
   iroh-adb pair ID TOKEN [--name N] pair with a device, using the text of its QR code
+  iroh-adb gen-pair DEVICE          make a paired device show a new pairing code, for
+                                    another computer to pair
   iroh-adb wireless DEVICE CODE     let a device turn on adb's TCP port itself, after
                                     every reboot: on the device, turn on Wireless
                                     debugging and open \"Pair device with pairing
@@ -141,6 +148,7 @@ async fn main() {
             };
             pair_command(id, token, &name).await
         }
+        ["gen-pair", device] => gen_pair_command(device).await,
         ["wireless", device, code] => wireless_command(device, code).await,
         ["device", dir, name] => {
             device(Path::new(dir), name, &Path::new(dir).join(RELAY_FILE)).await
@@ -756,6 +764,23 @@ impl Device {
         self.state.lock().unwrap().token = Some(token);
     }
 
+    /// Makes a new pairing token, replacing any unused one, and sends it to
+    /// the trusted computer that asked. The app shows its QR code meanwhile.
+    async fn gen_pair(&self, mut send: SendStream) -> anyhow::Result<()> {
+        self.new_token();
+        self.changed.notify_one();
+        let token = self
+            .state
+            .lock()
+            .unwrap()
+            .token
+            .clone()
+            .context("no pairing token")?;
+        send.write_all(token.as_bytes()).await?;
+        send.finish()?;
+        Ok(())
+    }
+
     fn forget(&self, id: EndpointId) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.trusted.retain(|(t, _)| *t != id);
@@ -861,6 +886,11 @@ impl Device {
                 }
             }
             STREAM_ADB if self.is_trusted(peer) => self.adb(&conn, send, recv).await,
+            STREAM_GEN_PAIR if self.is_trusted(peer) => {
+                if let Err(e) = self.gen_pair(send).await {
+                    eprintln!("new pairing code for {peer}: {e:#}");
+                }
+            }
             STREAM_WIRELESS if self.is_trusted(peer) => {
                 if let Err(e) = self.wireless_pair(send, recv).await {
                     eprintln!("Wireless debugging pairing for {peer}: {e:#}");
@@ -1472,6 +1502,44 @@ async fn pair(
     Ok((res?, version))
 }
 
+/// Asks an already trusted device to make a new pairing token, returning it.
+async fn gen_pair(endpoint: &Endpoint, addr: impl Into<EndpointAddr>) -> anyhow::Result<String> {
+    let (conn, _) = timeout(DIAL_TIMEOUT, dial(endpoint, addr))
+        .await
+        .context("timed out reaching the device")??;
+    let reply = async {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_all(&[STREAM_GEN_PAIR]).await?;
+        send.finish()?;
+        let mut token = vec![0; TOKEN_LEN];
+        recv.read_exact(&mut token).await?;
+        anyhow::Ok(String::from_utf8(token).context("bad pairing code from the device")?)
+    };
+    let res = timeout(SETUP_TIMEOUT, reply).await;
+    if closed_with(&conn, CLOSE_UNTRUSTED) {
+        bail!(
+            "the device doesn't trust this computer, or its app is too old; pair again, and \
+             update its app"
+        );
+    }
+    let res = res.context("timed out waiting for the device")?;
+    conn.close(VarInt::from_u32(0), b"new pairing code");
+    res
+}
+
+async fn gen_pair_command(device: &str) -> anyhow::Result<()> {
+    let dir = config_dir();
+    migrate(&dir)?;
+    let devices = read_devices(&dir.join("devices"))?;
+    let paired = find_paired(&devices, device)?;
+    let endpoint = endpoint(load_key(&dir)?, false, &dir.join(RELAY_FILE)).await?;
+    let res = gen_pair(&endpoint, paired.id).await;
+    endpoint.close().await;
+    let token = res?;
+    println!("iroh-adb pair {} {token}", paired.id);
+    Ok(())
+}
+
 async fn pair_command(id: &str, token: &str, name: &str) -> anyhow::Result<()> {
     let id: EndpointId = id.parse().context("invalid device id")?;
     if token.len() != TOKEN_LEN || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1521,12 +1589,8 @@ async fn pair_command(id: &str, token: &str, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Has a device pair with its own Wireless debugging, so it can turn on adbd's
-/// TCP port by itself.
-async fn wireless_command(device: &str, code: &str) -> anyhow::Result<()> {
-    let dir = config_dir();
-    migrate(&dir)?;
-    let devices = read_devices(&dir.join("devices"))?;
+/// The paired device named by `device`: its name, port, or id.
+fn find_paired<'a>(devices: &'a [Paired], device: &str) -> anyhow::Result<&'a Paired> {
     let found: Vec<&Paired> = devices
         .iter()
         .filter(|d| {
@@ -1535,8 +1599,8 @@ async fn wireless_command(device: &str, code: &str) -> anyhow::Result<()> {
                 || d.name.eq_ignore_ascii_case(device)
         })
         .collect();
-    let paired = match found.as_slice() {
-        [d] => *d,
+    match found.as_slice() {
+        [d] => Ok(*d),
         [] if devices.is_empty() => bail!(
             "no devices paired with this computer yet: open the app on the device, and run the \
              `iroh-adb pair ...` command its QR code shows"
@@ -1549,7 +1613,16 @@ async fn wireless_command(device: &str, code: &str) -> anyhow::Result<()> {
             bail!("no paired device {device:?}; paired: {}", names.join(", "))
         }
         _ => bail!("more than one device is called {device:?}; give its port"),
-    };
+    }
+}
+
+/// Has a device pair with its own Wireless debugging, so it can turn on adbd's
+/// TCP port by itself.
+async fn wireless_command(device: &str, code: &str) -> anyhow::Result<()> {
+    let dir = config_dir();
+    migrate(&dir)?;
+    let devices = read_devices(&dir.join("devices"))?;
+    let paired = find_paired(&devices, device)?;
     let endpoint = endpoint(load_key(&dir)?, false, &dir.join(RELAY_FILE)).await?;
     let res = async {
         let (conn, _) = timeout(DIAL_TIMEOUT, dial(&endpoint, paired.id))
@@ -2150,6 +2223,42 @@ mod tests {
         assert!(recv.read_to_end(10).await.is_err());
         conn.closed().await;
         assert!(closed_with(&conn, CLOSE_UNTRUSTED));
+    }
+
+    #[tokio::test]
+    async fn gen_pair_needs_trust_and_replaces_the_token() {
+        let lookup = MemoryLookup::new();
+        let dir = temp_dir("gen-pair");
+        let dev_ep = local_endpoint(&lookup, true).await;
+        let dev = Arc::new(Device::new(dev_ep.clone(), &dir, "tv".into()).unwrap());
+        tokio::spawn(dev.clone().accept_loop());
+        let host_ep = local_endpoint(&lookup, false).await;
+
+        // A computer the device doesn't trust can't ask for a code.
+        let err = gen_pair(&host_ep, dev_ep.id()).await.unwrap_err();
+        assert!(err.to_string().contains("doesn't trust"), "{err:#}");
+
+        // Once paired, the same computer can ask for a new code.
+        dev.new_token();
+        let old = token(&dev);
+        pair(&host_ep, dev_ep.id(), &old, "laptop").await.unwrap();
+        let fresh = gen_pair(&host_ep, dev_ep.id()).await.unwrap();
+        assert_eq!(fresh.len(), TOKEN_LEN);
+        assert!(fresh.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(fresh, old);
+        assert_eq!(token(&dev), fresh);
+        // The app shows the new code, and the old one is no longer good.
+        assert!(
+            dev.json().contains(&format!(
+                r#""text":"iroh-adb pair {} {fresh}""#,
+                dev_ep.id()
+            )),
+            "{}",
+            dev.json()
+        );
+        assert!(pair(&host_ep, dev_ep.id(), &old, "other").await.is_err());
+        pair(&host_ep, dev_ep.id(), &fresh, "other").await.unwrap();
+        assert!(dev.json().contains(r#""pair":null"#));
     }
 
     /// Two in-memory pipes, one each way, that deliver what's written
