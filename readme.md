@@ -42,8 +42,9 @@ run.
 
 ### Private Relay
 
-If your connection often says relayed, then large transfers (like
-application installs) will benefit from a private relay. If it is, [your own
+If your connection is often relayed (the app shows "Relayed via ...", or the
+host logs "still relayed after 7s"), then large transfers (like application
+installs) will benefit from a private relay. [Your own
 relay](https://docs.iroh.computer/concepts/relays#deploy-your-own-relay) can
 help. Tell both ends about it in a `relay.env` file:
 
