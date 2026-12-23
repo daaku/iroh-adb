@@ -1,6 +1,6 @@
 [package]
 name = "iroh-adb"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 description = "adb over iroh"
 
@@ -11,11 +11,11 @@ path = "main.rs"
 [dependencies]
 anyhow = "1.0"
 curve25519-dalek = "5"
+getrandom = { version = "0.4", features = ["sys_rng"] }
 iroh = "1.7"
 iroh-mdns-peer-lookup = "0.1"
 mimalloc = { version = "0.1", default-features = false }
 qrcode = { version = "0.15", default-features = false }
-getrandom = { version = "0.4", features = ["sys_rng"] }
 rcgen = { version = "0.14", default-features = false, features = [
   "crypto",
   "ring",
