@@ -3,17 +3,20 @@
 # the checkout and packs target/release/iroh-adb, so it's the same binary
 # `cargo build --release` leaves there. The version is `git describe`'s:
 # 0.5.0 at a tag, 0.5.0.r2.gabc1234 after it, .dirty with uncommitted changes.
+# Changes only to arch/ don't count: bump pkgrel for those.
 pkgname=iroh-adb
 pkgver=$(
-  git -C "$startdir/.." describe --tags --dirty |
-    sed 's/^v//; s/-\([0-9]*\)-g/.r\1.g/; s/-/./g'
+  cd "$startdir/.."
+  git describe --tags "$(git log -1 --format=%H -- . ':!arch')" |
+    sed 's/^v//; s/-\([0-9]*\)-g/.r\1.g/; s/-/./g' | tr -d '\n'
+  git diff --quiet HEAD -- . ':!arch' || echo .dirty
 )
-pkgrel=1
+pkgrel=2
 pkgdesc='adb to your Android TVs and phones from anywhere, over iroh'
 arch=(x86_64 aarch64)
 url=https://github.com/daaku/iroh-adb
 license=(MIT)
-depends=(android-tools gcc-libs glibc)
+depends=(android-tools glibc libgcc)
 makedepends=(cargo git)
 provides=(iroh-adb-bin)
 conflicts=(iroh-adb-bin)
