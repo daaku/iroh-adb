@@ -34,7 +34,7 @@
                 android:value="Lets the user's paired computers reach this device's adb through an encrypted tunnel" />
         </service>
 
-        <!-- Starts the tunnel after a reboot or an update, once a computer is paired. -->
+        <!-- Starts the tunnel after an update, or a reboot of a TV or a plugged in device, once a computer is paired. -->
         <receiver android:name=".TunnelService$Start" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

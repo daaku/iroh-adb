@@ -8,10 +8,13 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -37,7 +40,8 @@ import org.json.JSONObject
  * on stdin and prints its state as a line of JSON on stdout each time it
  * changes; see device() in main.rs. A foreground service, so Android lets it
  * run while other apps are open, but it holds no wake lock: when the device
- * sleeps, so does the tunnel.
+ * sleeps, so does the tunnel. Once stopped, it only comes back by itself on
+ * a TV or a device that's plugged in; see unattended().
  */
 class TunnelService : Service() {
     interface Listener {
@@ -69,6 +73,19 @@ class TunnelService : Service() {
         /** Whether any computer is paired: written by the tunnel, a line each. */
         fun anyPaired(c: Context): Boolean = File(c.filesDir, "trusted").length() > 0
 
+        /**
+         * Whether the tunnel may start by itself: on a TV, or while plugged in.
+         * On battery, once it's stopped, it's off until the app is opened.
+         */
+        private fun unattended(c: Context): Boolean {
+            if (c.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)) return true
+            // Sticky, so this only reads the last value. A receiver's own context
+            // may not register one, even so.
+            val battery = c.applicationContext
+                .registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            return (battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+        }
+
         /** "2 connected, 3 open connections", for the notification. */
         fun summary(s: JSONObject): String {
             val peers = s.optJSONArray("peers")
@@ -85,10 +102,15 @@ class TunnelService : Service() {
         }
     }
 
-    /** Starts the tunnel after a reboot or an update, if it has anyone to serve. */
+    /**
+     * Starts the tunnel after a reboot or an update, if it has anyone to serve.
+     * An update starts it even on battery, as it may have come through the tunnel.
+     */
     class Start : BroadcastReceiver() {
         override fun onReceive(c: Context, intent: Intent) {
-            if (anyPaired(c)) c.startForegroundService(Intent(c, TunnelService::class.java))
+            if (!anyPaired(c)) return
+            if (intent.action != Intent.ACTION_MY_PACKAGE_REPLACED && !unattended(c)) return
+            c.startForegroundService(Intent(c, TunnelService::class.java))
         }
     }
 
@@ -130,8 +152,14 @@ class TunnelService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // No intent means Android killed it and is starting it again. It may have
+        // been unplugged since it was last started.
+        if (intent == null && !unattended(this)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         intent?.getStringExtra("cmd")?.let(::write)
-        return START_STICKY
+        return if (unattended(this)) START_STICKY else START_NOT_STICKY
     }
 
     override fun onDestroy() {
