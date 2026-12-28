@@ -61,7 +61,9 @@ the SDK licenses are accepted. Run Gradle with a JVM via `JAVA_HOME`/`PATH`
   library.
 - **The app** is two Kotlin files: `TunnelService` runs the process and tells
   it when the network changes, and `MainActivity` draws the state with
-  Compose, for remotes and touch alike.
+  Compose, for remotes and touch alike. On a TV or a plugged in device the
+  tunnel starts at boot and restarts if Android kills it; on battery it stays
+  off until the app is opened. An update restarts it everywhere.
 - **Trust** is by iroh identity, the computer's public key. A connection
   opens with one byte saying what it's for. Anyone can try to pair with a
   token; only trusted identities get to adbd. Removing a computer closes its
