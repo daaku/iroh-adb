@@ -51,6 +51,8 @@ class TunnelService : Service() {
     companion object {
         const val TAG = "iroh-adb"
         private const val CHANNEL = "tunnel"
+        /** How long a pairing code outlives the app being on screen. */
+        private val CODE_LIFE = TimeUnit.MINUTES.toMillis(10)
 
         var listener: Listener? = null
         var state: JSONObject? = null
@@ -66,8 +68,16 @@ class TunnelService : Service() {
             }
         }
 
-        fun stop(c: Context) {
-            c.stopService(Intent(c, TunnelService::class.java))
+        /** The app was left: drops the pairing code if it isn't back in a while. */
+        fun expireCode() {
+            val service = running ?: return
+            service.ui.removeCallbacks(service.expire)
+            service.ui.postDelayed(service.expire, CODE_LIFE)
+        }
+
+        /** The app is back, so the code is good for as long as it's open. */
+        fun keepCode() {
+            running?.let { it.ui.removeCallbacks(it.expire) }
         }
 
         /** Whether any computer is paired: written by the tunnel, a line each. */
@@ -117,6 +127,11 @@ class TunnelService : Service() {
     private val ui = Handler(Looper.getMainLooper())
     private val netChanged = Runnable { write("net") }
     private val restart = Runnable { start() }
+    private val expire = Runnable {
+        write("cancel")
+        // With no computer paired, there's no one to serve.
+        if (!anyPaired(this)) stopSelf()
+    }
     private var proc: Process? = null
     private var stdin: OutputStream? = null
     private var restartDelay = 1000L
