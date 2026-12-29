@@ -112,6 +112,7 @@ class MainActivity : ComponentActivity(), TunnelService.Listener {
 
     override fun onStart() {
         super.onStart()
+        TunnelService.keepCode()
         TunnelService.listener = this
         ui.post(poll)
         onState(TunnelService.state)
@@ -121,11 +122,9 @@ class MainActivity : ComponentActivity(), TunnelService.Listener {
         super.onStop()
         TunnelService.listener = null
         ui.removeCallbacks(poll)
-        // A code is only good while it's on screen.
-        if (pairing) TunnelService.send(this, "cancel")
-        pairing = false
-        codeShown = false
-        if (!TunnelService.anyPaired(this)) TunnelService.stop(this)
+        // The pair command may be on its way to the computer through another
+        // app, so its code stays good for a while.
+        if (pairing || !TunnelService.anyPaired(this)) TunnelService.expireCode()
     }
 
     override fun onState(state: JSONObject?) {
