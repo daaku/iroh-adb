@@ -1,7 +1,9 @@
 package org.daaku.irohadb
 
+import android.Manifest
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -10,6 +12,7 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -89,9 +92,19 @@ class MainActivity : ComponentActivity(), TunnelService.Listener {
     /** Showing a pairing code, or about to; and whether it has come yet. */
     private var pairing by mutableStateOf(false)
     private var codeShown = false
+    // Once allowed, have the tunnel look for direct paths again.
+    private val localNetwork =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) TunnelService.send(this, "net")
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Android 17 blocks the local network without this, leaving only the relay
+        // to reach computers on it. Shows nothing if it's already granted.
+        if (savedInstanceState == null && Build.VERSION.SDK_INT >= 37) {
+            localNetwork.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        }
         val window = this.window
         setContent {
             MaterialTheme(colorScheme = DARK) {
